@@ -77,7 +77,13 @@ def pt_bonuses(text: str) -> list[tuple[set, int, int, str | None]]:
     Countless Battles). Quoted granted abilities are skipped, so Giant Inheritance's "Whenever this
     creature attacks" isn't read as a bonus."""
     out = []
-    for m in _PT_SUBJECT.finditer(re.sub(r"\"[^\"]*\"", "", text)):
+    text = re.sub(r"\"[^\"]*\"", "", text)
+    for m in _PT_SUBJECT.finditer(text):
+        # Not a static bonus: an activated ability's effect ("Strange new worlds — {6}: This creature gets +2/+2 until end of turn", Astute
+        # Terraformer: it showed 4/4 with nothing paid), or anything "until end of turn" (that is the activation's or trigger's, kept in temp).
+        line_head = text[text.rfind("\n", 0, m.start()) + 1:m.start()]
+        if ": " in line_head or "until end of turn" in m.group(2):
+            continue
         subj = m.group(1).lower()
         who = ({"self", "enchanted"} if "and enchanted" in subj else {"self"} if subj.startswith("this")
                else {"enchanted"})
