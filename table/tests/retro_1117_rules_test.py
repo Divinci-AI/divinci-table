@@ -1,6 +1,8 @@
-"""Game retro 2026-11-16/17 (the Star Trek set), four rules the table got wrong, each found live:
+"""Game retro 2026-11-16/17 (the Star Trek set), five rules the table got wrong, each found live:
 
   S  a Saga put onto the battlefield (a host `put`, the discover free cast, a blink, a return) entered with lore 0 and no chapter I.
+  X  "exile a card from your hand" (All Good Things... I–III) took the card out of the hand and put it nowhere. Now it is in its owner's exile,
+     named, and remembered as exiled with the Saga, so chapter IV ("If all cards exiled with this Saga share a card type, you gain 10 life") runs.
   T  He's Dead, Jim destroyed a Class-F Shuttlecraft below its station threshold (not a creature). A creature-targeting effect checks what the
      permanent is NOW, when it is aimed and again when it resolves; the spoken/attention removal routes check it too.
   P  Astute Terraformer showed 4/4: its activated "{6}: This creature gets +2/+2 until end of turn" was read as a static bonus.
@@ -93,6 +95,48 @@ def saga_routes():
 
 
 # ── X: exile from hand, and chapter IV ───────────────────────────────────────────────────────────────────────────────────────────────────────
+def exile_from_hand():
+    b = seat(S, 50, asks=True)
+    stack(b, "Mugato", "Horta", "Plains", "Island")
+    b.hand.append(card("Forest"))
+    b.hand.append(card(AGT))
+    b.put(AGT)
+    g = perm(b, AGT)
+    pend = b.__dict__.get("pending_choices") or []
+    check(len(pend) == 1 and pend[0]["slot"].get("zone") == "hand", "chapter I: draw two, then the seat is asked which card to exile from its hand", pend)
+    forest = next(c for c in b.hand if c["name"] == "Forest")
+    out = " ".join(b.resolve_choice(pend[0], [{"card": forest, "owner": b}]))
+    check(not any(c["name"] == "Forest" for c in b.hand) and names(b.exile_zone()) == ["Forest"],
+          "the exiled card is in its owner's exile zone (it used to vanish)", (names(b.hand), names(b.exile_zone())))
+    check("I exile Forest from my hand" in out, "…and the log names it (it is exiled face up)", out)
+    check([c["name"] for _, c in g.exiled_with] == ["Forest"], "…linked to the Saga: exiled WITH it", g.exiled_with)
+
+    def run_iv(exiled):
+        v = seat(S, 51)
+        sg = onto(v, AGT)
+        sg.lore = 3
+        sg.exiled_with = tuple((v, card(n)) for n in exiled)
+        life0 = v.life
+        said = " ".join(v.saga_tick(sg))
+        return v.life - life0, said, sg in v.battlefield
+    gain, said, left = run_iv(["Forest", "Plains", "Island"])
+    check(gain == 10 and "are all land cards: I gain 10 life" in said and not left, "chapter IV: three lands exiled with it share a type: +10 life, then it goes", (gain, said))
+    gain, said, _ = run_iv(["Forest", "Mugato", "Horta"])
+    check(gain == 0 and "share no card type" in said, "…a land and two creatures: no life", (gain, said))
+    gain, said, _ = run_iv(["Mugato", "Horta"])
+    check(gain == 10, "…two creature cards: +10", (gain, said))
+    check(player.VirtualPlayer.can_run(b, "IV — If all cards exiled with this Saga share a card type, you gain 10 life.", AGT),
+          "chapter IV is no longer a by-hand line (coverage)")
+
+    a = seat(C, 52)                                     # an engine seat picks its cheapest card; the same zone, the same link
+    stack(a, "Mugato", "Plains")
+    a.hand.append(card(AGT))
+    a.put(AGT)
+    g = perm(a, AGT)
+    check(names(a.exile_zone()) == ["Plains"] and [c["name"] for _, c in g.exiled_with] == ["Plains"], "an engine seat's pick goes to exile and is linked too",
+          (names(a.exile_zone()), g.exiled_with))
+
+
 # ── T: a creature-targeting effect needs a creature NOW ─────────────────────────────────────────────────────────────────────────────────────
 def target_types():
     a, b = seat(M, 60), seat(S, 61)
@@ -197,6 +241,7 @@ def table_spoken():
 
 
 SECTIONS = [("S a Saga entering by any route", saga_routes),
+            ("X exile from hand; chapter IV", exile_from_hand),
             ("T creature targets by current type", target_types),
             ("P Astute Terraformer", terraformer),
             ("K kicker sacrifice is not the target", kicker),

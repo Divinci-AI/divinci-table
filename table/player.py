@@ -1325,6 +1325,14 @@ class VirtualPlayer:
             said.append(f"{p.name} is done: it goes to the graveyard.")
         return said
 
+    def exiled_from_hand(self, c: dict, src) -> None:
+        """A card exiled from this seat's hand ("Draw two cards, then exile a card from your hand": All Good Things...) goes to its exile zone, face
+        up (it is public from now on), and is remembered as exiled WITH the source permanent, for "cards exiled with this Saga" (chapter IV).
+        Retro 2026-11-16: it left the hand and went nowhere at all."""
+        self.exile_zone().append(c)
+        if src is not None and getattr(src, "id", 0):
+            src.exiled_with = (*src.exiled_with, (self, c))
+
     def saga_entered(self, p: Perm) -> list[str]:
         """A Saga entering the battlefield by ANY route (cast, a host `put`, a free cast, a return from the graveyard or exile, a blink: each makes a
         new object) gets its first lore counter and chapter I. Retro 2026-11-16: a Saga put onto the battlefield sat at lore 0 with no chapter I.
@@ -1606,6 +1614,18 @@ class VirtualPlayer:
             self.life += int(m.group(1))
             self.out(kind="life", player=self.name, delta=int(m.group(1)))
             return [f"I gain {m.group(1)} life."]
+        m = re.fullmatch(r"if all cards exiled with this saga share a card type, you gain (\d+) life", low)
+        if m:                                              # All Good Things... IV: the cards its chapters exiled from the hand (exiled_from_hand)
+            cards = [c for _, c in (getattr(src, "exiled_with", None) or ())]
+            shared = set.intersection(*[set(c.get("types") or []) for c in cards]) if cards else set()
+            if not cards:
+                return [f"{who}: no cards were exiled with it: no life."]
+            names = ", ".join(c["name"] for c in cards)
+            if not shared:
+                return [f"{who}: the cards exiled with it ({names}) share no card type: no life."]
+            self.life += int(m.group(1))
+            self.out(kind="life", player=self.name, delta=int(m.group(1)))
+            return [f"{who}: the cards exiled with it ({names}) are all {'/'.join(sorted(shared)).lower()} cards: I gain {m.group(1)} life."]
         m = re.fullmatch(r"you lose (\d+) life", low)
         if m:
             self.life -= int(m.group(1))
@@ -2161,12 +2181,15 @@ class VirtualPlayer:
                 return [f"{c['name']} goes from my graveyard to the {'top' if top else 'bottom'} of my library."] + o.left_graveyard()
             if kind == "exile-card":
                 o.graveyard.remove(c)
+                o.exile_zone().append(c)                      # exiled face up: it is in its owner's exile, not gone (retro 2026-11-16)
                 return [f"{c['name']} is exiled from {'my' if o is self else o.name + chr(39) + 's'} graveyard."] + o.left_graveyard()
             if kind in ("discard", "exile-hand"):
                 o.hand.remove(c)
                 if kind == "discard":
                     o.graveyard.append(c)
-                said = [f"I discard {c['name']}."] if kind == "discard" else ["I exile a card from my hand."]
+                else:
+                    o.exiled_from_hand(c, src)
+                said = [f"I discard {c['name']}."] if kind == "discard" else [f"I exile {c['name']} from my hand."]
                 if " ||then|| " in text:
                     more, left = o.run_effects(src, text.split(" ||then|| ", 1)[1])
                     said += more
@@ -2346,6 +2369,8 @@ class VirtualPlayer:
                 self.hand.remove(c)
                 if kind == "discard":
                     self.graveyard.append(c)
+                else:
+                    self.exiled_from_hand(c, src)
                 out.append(c["name"])
             said = [f"{who}: I {'discard' if kind == 'discard' else 'exile'} {', '.join(out) or 'nothing'}."]
             if out and " ||then|| " in t:
