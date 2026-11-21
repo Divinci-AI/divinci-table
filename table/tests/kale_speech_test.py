@@ -207,6 +207,26 @@ with env(TABLE_VOICE_ENGINE="kale", TABLE_KALE_VOICES=None):
     with contextlib.redirect_stderr(io.StringIO()):
         ok = sp2.say_line("Claude", "Hello.")
     check(ok and len(say2.calls) == 1 and not sp2.kale_broken, "a failed synthesis falls back for that line only (the model stays in use)")
+    say3, err3 = FakeSay(), io.StringIO()
+    sp3 = kv.Speaker(model=Boom(), player=FakePlayer(), say_runner=say3)
+    with contextlib.redirect_stderr(err3):
+        for t in ("a", "b", "c"):
+            sp3.say_line("Claude", t)
+    check(len(say3.calls) == 3 and err3.getvalue().count("[kale_voice]") == 1, "three failed syntheses: three lines said, one log line")
+
+    class Runtime:
+        def resolve_voice(self, v): return v
+        def speak(self, text, voice=None): return np.zeros(0, np.float32)
+    try:
+        kv.KaleModel(Path("/x"), runtime=lambda d: Runtime()).synth("jack", "Hello.")
+        check(False, "a synthesis that returns no audio is an error, not silence")
+    except kv.KaleUnavailable:
+        check(True, "a synthesis that returns no audio is an error, not silence")
+    say4 = FakeSay()
+    sp4 = kv.Speaker(model=kv.KaleModel(Path("/x"), runtime=lambda d: Runtime()), player=FakePlayer(), say_runner=say4)
+    with contextlib.redirect_stderr(io.StringIO()):
+        sp4.say_line("Claude", "Hello.")
+    check(len(say4.calls) == 1, "...so the line is said with `say` instead of being lost")
 
 # ── 4. the engine switch ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 print("engine switch")
@@ -261,6 +281,9 @@ with env(TABLE_VOICE_ENGINE="kale", TABLE_KALE_VOICES=None, TABLE_NO_VOICE=None)
     check(kv.speak_event(ev(speech=""), isai) is False and len(m.said) == n, "an explicit empty `speech` is silent (as on the stream)")
     check(kv.speak_event(ev(speaker="Michael"), isai) is False, "a person's line: no")
     check(kv.speak_event(ev(speaker="Bot"), isai) is False, "an AI seat with no voice in the map: no (its page speech continues)")
+    with env(TABLE_KALE_VOICES="Claude=jack,Sam=owen"):
+        n = len(m.said)
+        check(kv.speak_event(ev(speaker="Sam"), isai) is False and len(m.said) == n, "a seat that HAS a voice in the map but is not an AI (a person): still no")
     check(kv.speak_event({"type": "life", "speaker": "Claude", "text": "x"}, isai) is False, "only `say` events")
     with env(TABLE_NO_VOICE="1"):
         check(kv.speak_event(ev(), isai) is False, "TABLE_NO_VOICE=1 keeps it quiet")
