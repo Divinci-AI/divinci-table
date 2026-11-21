@@ -3805,6 +3805,11 @@ def _manual(cls):
             kick_victim = self.perm(str(kick_sac))
             if kick_victim not in fits:
                 raise IllegalAction(f"{self.shown(kick_victim)} isn't {kick[1]}. Nothing was paid")
+            if any(a_.get("perm") is kick_victim for a_ in aim or []):
+                # retro 2026-11-17: kicked Eject the Warp Core aimed at the very creature its kicker sacrificed, and fizzled. The sacrifice is a cost,
+                # paid before the spell resolves: the sacrificed permanent can't be what the spell is aimed at.
+                raise IllegalAction(f"{self.shown(kick_victim)} is what you sacrifice to kick {c['name']}: it can't also be its target. "
+                                    "Name another target, or sacrifice something else. Nothing was paid")
         cost_ = (c.get("manaCost", "") or "") + (kick[1] if kick and kick[0] == "mana" else "")
         pay = self.plan_payment(cost_, extra, only=only)
         if pay is None and only is not None:

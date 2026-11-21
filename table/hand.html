@@ -410,6 +410,17 @@ function kickPicker(c) {
 function kickRefresh(box) {
   if (!box) return; const on = !!(box.querySelector("[data-kickfor]") || {}).checked, H = PH && PH.held;
   const sac = box.querySelector("[data-ksacfor]"); if (sac) sac.style.display = on ? "" : "none";
+  // retro 2026-11-17: the kicker's sacrifice is chosen FIRST and is never offered as the target (kicked Eject the Warp Core aimed at the creature it
+  // sacrificed, and fizzled). Its option leaves every target list while the kicker is ticked; a target that was it moves to the next one.
+  const gone = on && sac && sac.value && S ? `${S.seat}|${sac.value}` : "";
+  let moved = false;
+  for (const sel of box.querySelectorAll("select[data-slot]")) {
+    for (const o of sel.options) { const hit = !!gone && o.value === gone; o.disabled = hit; o.hidden = hit; }
+    if (sel.selectedOptions[0] && sel.selectedOptions[0].disabled) { const nx = [...sel.options].find(o => !o.disabled); sel.value = nx ? nx.value : ""; moved = true; } }
+  let note = box.querySelector("[data-kicknote]");
+  if (gone && !note && sac) { sac.insertAdjacentHTML("afterend", `<div class="sub" data-kicknote style="color:#f4dc9b">What you sacrifice to kick it can't also be its target.</div>`); note = box.querySelector("[data-kicknote]"); }
+  if (note) note.style.display = gone ? "" : "none";
+  if (moved && note) note.textContent = "What you sacrifice to kick it can't also be its target: the target moved to the next one. Check it before you cast.";
   const kcb = box.querySelector("[data-kickfor]"), btn = box.querySelector("[data-cast],[data-fancast],[data-xcast]");
   for (const sel of box.querySelectorAll("select[data-slot]")) {
     const val = H ? `card|${H.by}|${H.spell}` : "", extra = sel.querySelector("option[data-kickadd]");
@@ -422,7 +433,9 @@ function kickRefresh(box) {
 }
 document.addEventListener("change", e => { const el = e.target; if (!el || !el.dataset) return;
   if (el.dataset.kickfor !== undefined) { (kickVals[el.dataset.kickfor] ||= {}).on = el.checked; kickRefresh(el.closest(".card, #fanact") || document); }
-  if (el.dataset.ksacfor !== undefined) (kickVals[el.dataset.ksacfor] ||= {}).sac = el.value; });
+  if (el.dataset.ksacfor !== undefined) { (kickVals[el.dataset.ksacfor] ||= {}).sac = el.value; kickRefresh(el.closest(".card, #fanact") || document); } });
+// after a panel is redrawn, the ticked kicker's sacrifice leaves its target lists again
+function kickRefreshAll(root) { for (const k of (root || document).querySelectorAll("[data-kickfor]")) kickRefresh(k.closest(".card, #fanact")); }
 document.addEventListener("input", e => { const el = e.target; if (el && el.dataset && el.dataset.xfor !== undefined) xVals[el.dataset.xfor] = el.value; });
 const xPicker = c => /\{X\}/.test(c.cost || "") ? `<label class="sub" style="margin-right:6px;font-size:16px">X = <input type="number" inputmode="numeric" min="0" max="30" value="${esc(xVals[c.name] ?? 0)}" data-xfor="${esc(c.name)}" style="width:4.5em;font-size:18px;padding:6px"></label>` : "";
 // Item 3: "Pay with: Auto / Choose lands" next to every Cast button. Auto = the table picks. Choose = piles of your untapped sources (×N, colours), "+" / "−"
@@ -767,7 +780,7 @@ function drawFan(hand, myTurn) {
     `<button class="fanx" data-fanclose title="Close this panel without doing anything (Esc, or click anywhere else)">✕ Close</button><div class="nm">${esc(c.name)} <span class="sub">${esc(c.cost || "")} · ${esc(c.type || "")}${c.pt ? " · " + esc(c.pt) : ""}</span></div><div class="x">${esc(c.text || "")}</div>` +
     (c.land ? (c.shock_land ? `<button data-fanland="${fanSel}" data-pay="1" ${S.land_played || !myTurn ? "disabled" : ""}>Play it, paying the life</button><button data-fanland="${fanSel}" ${S.land_played || !myTurn ? "disabled" : ""}>Play it tapped</button>`
                             : `<button data-fanland="${fanSel}" ${S.land_played || !myTurn ? "disabled" : ""}>Play land</button>`) : "") +
-    (!c.land && !c.aura_targets && !modesOf(c).length ? slotsHtml(c.slots, "fan") + xPicker(c) + kickPicker(c) + payControl(c) + `<button data-fancast="${fanSel}" ${c.castable_now && slotsReady(c.slots) ? "" : "disabled"}>Cast</button>${c.castable_now && !slotsReady(c.slots) ? '<div class="x" style="color:#ffb38f">Nothing it can aim at right now.</div>' : ""}` : "") +
+    (!c.land && !c.aura_targets && !modesOf(c).length ? kickPicker(c) + slotsHtml(c.slots, "fan") + xPicker(c) + payControl(c) + `<button data-fancast="${fanSel}" ${c.castable_now && slotsReady(c.slots) ? "" : "disabled"}>Cast</button>${c.castable_now && !slotsReady(c.slots) ? '<div class="x" style="color:#ffb38f">Nothing it can aim at right now.</div>' : ""}` : "") +
     (!c.land && modesOf(c).length ? modesOf(c).map((m, k) => { const ms = (c.mode_slots || [])[k]; return `<div>` + slotsHtml(ms, "fanm" + k) + `<button data-fanmode="${fanSel}" data-mode="${k + 1}" ${c.castable_now && slotsReady(ms) ? "" : "disabled"} title="${esc(m.text)}">Cast: ${esc(m.name)}</button></div>`; }).join("") : "") +
     (!c.land && !c.castable_now ? `<div class="x" style="color:#ffb38f;margin-top:6px">${c.why_not ? "Can't cast now: " + esc(c.why_not) : (S.permanents || []).some(p => /Land/.test(p.type || "") && p.tapped) && !(S.mana_sources || []).length ? "Your lands are tapped, so there is no mana left to pay with. Cast taps your lands for you, so don't tap them first." : "Not castable right now (not enough mana, or the wrong time)."}</div>` : "") +
     (c.aura_targets ? `<select id="fanon">${c.aura_targets.map(t => `<option>${esc(t)}</option>`).join("")}</select><button data-fanaura="${fanSel}" ${c.castable_now ? "" : "disabled"}>Cast on it</button>` : "") +
@@ -1315,7 +1328,7 @@ function draw() {
       ${c.land && c.shock_land ? `<button data-land="${i}" data-pay="1" ${S.land_played || !myTurn ? "disabled" : ""}>Play it, paying the life</button>` : ""}
       ${c.land ? `<button data-land="${i}" ${S.land_played || !myTurn ? "disabled" : ""} ${myTurn ? "" : 'title="not your turn"'}>${c.shock_land ? "Play it tapped" : "Play land"}</button>` : ""}
       ${!c.land && !c.aura_targets ? (modesOf(c).length ? modesOf(c).map((m, k) => { const ms = (c.mode_slots || [])[k]; return `<div>` + slotsHtml(ms, "listm" + i + "-" + k) + `<button data-listmode="${i}" data-mode="${k + 1}" ${c.castable_now && slotsReady(ms) ? "" : "disabled"} title="${esc(m.text)}">Cast: ${esc(m.name)}</button></div>`; }).join("")
-        : slotsHtml(c.slots, "list" + i) + xPicker(c) + kickPicker(c) + payControl(c) + `<button data-cast="${i}" ${c.castable_now && slotsReady(c.slots) ? "" : "disabled"}>Cast</button>`) : ""}
+        : kickPicker(c) + slotsHtml(c.slots, "list" + i) + xPicker(c) + payControl(c) + `<button data-cast="${i}" ${c.castable_now && slotsReady(c.slots) ? "" : "disabled"}>Cast</button>`) : ""}
       ${c.aura_targets ? `<select data-on="${i}">${c.aura_targets.map(t => `<option>${esc(t)}</option>`).join("")}</select><button data-auracast="${i}" ${c.castable_now ? "" : "disabled"}>Cast on it</button>` : ""}
       ${c.face_down_castable ? `<button data-fd="${i}">Cast face down {3}</button>` : ""}
       ${c.cycle_cost ? `<button data-cycle="${i}" ${c.cycle_can === false ? "disabled" : ""} title="pay it, discard this, and take a basic land from your library">Landcycle ${esc(c.cycle_cost)}</button>${c.cycle_can === false && c.cycle_why ? `<div class="sub" style="color:#ffb38f">Can't landcycle now: ${esc(c.cycle_why)}</div>` : ""}` : ""}
@@ -1327,6 +1340,7 @@ function draw() {
   drawFan(hand, myTurn);
   const perms = S.permanents || [];
   drawMulligan(); drawSurveil(); drawChoices(); drawBeam(myTurn); drawTop(); drawExile(myTurn); drawManual(); drawPay();
+  kickRefreshAll();                                 // a ticked kicker's sacrifice stays off the redrawn target lists
   (EQ.list && EQ.list.moved ? {} : $("field")).innerHTML = perms.length ? perms.map(p => {      // (not under a finger that is dragging an Equipment over it)
     const ready = myTurn && canAttack(p);
     const chg = +p.charge || 0;
@@ -1590,7 +1604,7 @@ function drawExile(myTurn) {
     <div class="x">${esc(c.text || "")}</div>
     ${c.land ? `<button data-xland="${i}" ${S.land_played || !myTurn ? "disabled" : ""} ${myTurn ? "" : 'title="not your turn"'}>Play land from exile</button>` : ""}
     ${!c.land && !c.aura_targets ? (modesOf(c).length ? modesOf(c).map((m, k) => { const ms = (c.mode_slots || [])[k]; return `<div>` + slotsHtml(ms, "xm" + i + "-" + k) + `<button data-xmode="${i}" data-mode="${k + 1}" ${c.castable_now && slotsReady(ms) ? "" : "disabled"} title="${esc(m.text)}">Cast from exile: ${esc(m.name)}</button></div>`; }).join("")
-      : slotsHtml(c.slots, "x" + i) + xPicker(c) + kickPicker(c) + `<button data-xcast="${i}" ${c.castable_now && slotsReady(c.slots) ? "" : "disabled"}>Cast from exile</button>`) : ""}
+      : kickPicker(c) + slotsHtml(c.slots, "x" + i) + xPicker(c) + `<button data-xcast="${i}" ${c.castable_now && slotsReady(c.slots) ? "" : "disabled"}>Cast from exile</button>`) : ""}
     ${c.aura_targets ? `<select data-xon="${i}">${c.aura_targets.map(t => `<option>${esc(t)}</option>`).join("")}</select><button data-xaura="${i}" ${c.castable_now ? "" : "disabled"}>Cast on it from exile</button>` : ""}
     ${!c.land && !c.castable_now ? `<div class="x" style="color:#ffb38f">${c.why_not ? "Can't cast now: " + esc(c.why_not) : "Not castable right now (not enough mana, or the wrong time)."}</div>` : ""}</div>`).join("")}</div>` : "";
 }

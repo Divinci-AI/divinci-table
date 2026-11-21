@@ -1,6 +1,7 @@
-"""Game retro 2026-11-16/17 (the Star Trek set), one rule the table got wrong, each found live:
+"""Game retro 2026-11-16/17 (the Star Trek set), two rules the table got wrong, each found live:
 
   P  Astute Terraformer showed 4/4: its activated "{6}: This creature gets +2/+2 until end of turn" was read as a static bonus.
+  K  kicked Eject the Warp Core could be aimed at the creature its kicker sacrificed (it fizzled). The cast is refused, nothing paid.
 
 The engine on its own (seeded seats, libraries stacked by hand), then real tables on free ports, through the seats' own keys.
 
@@ -87,9 +88,28 @@ def terraformer():
 
 
 # ── K: the kicker's sacrifice can't be the target ────────────────────────────────────────────────────────────────────────────────────────────
+def kicker():
+    a, b = seat(M, 80), seat(S, 81)
+    for _ in range(3):
+        onto(a, "Swamp")
+    h = onto(a, "Horta")
+    crew = onto(b, "Cold-Blooded Crew")
+    a.hand.append(card(EJECT))
+    try:
+        a.manual_cast(EJECT, kicked=True, kick_sac=f"#{h.id}", aim=[{"perm": h, "owner": a}])
+        refused = ""
+    except player.IllegalAction as e:
+        refused = str(e)
+    check("can't also be its target" in refused and "Nothing was paid" in refused, "kicked, aimed at the creature it sacrifices: refused", refused)
+    check(h in a.battlefield and EJECT in names(a.hand) and not any(p.tapped for p in a.battlefield), "…nothing was paid or sacrificed", [(p.name, p.tapped) for p in a.battlefield])
+    said = " ".join(a.manual_cast(EJECT, kicked=True, kick_sac=f"#{h.id}", aim=[{"perm": crew, "owner": b}]))
+    check(h not in a.battlefield and crew not in b.battlefield and "sacrificing Horta" in said, "aimed at Cold-Blooded Crew instead: Horta is sacrificed, the Crew gets -6/-6 and dies", said)
+
+
 # ── a real table ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-SECTIONS = [("P Astute Terraformer", terraformer)]
+SECTIONS = [("P Astute Terraformer", terraformer),
+            ("K kicker sacrifice is not the target", kicker)]
 
 if __name__ == "__main__":
     only = os.environ.get("R1117_ONLY")

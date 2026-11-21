@@ -690,8 +690,11 @@ def legal_actions(sn: str) -> dict:
             fits = [q for q in v.battlefield if any(q.is_(w.strip().capitalize()) for w in k[1].split(" or "))]
             if not fits:
                 return
-            body = {"kicked": True, "kick_sac": f"#{min(fits, key=lambda q: v.stats(q)[0] if q.is_('Creature') else 0).id}"}
+            sac_ = min(fits, key=lambda q: v.stats(q)[0] if q.is_('Creature') else 0)
+            body = {"kicked": True, "kick_sac": f"#{sac_.id}"}
         sl = _pl.card_slots({**c, "text": _pl.kicked_text(c.get("text") or "", True)})
+        if body.get("kick_sac"):                           # what the kicker sacrifices is gone before the spell resolves: never its target too
+            sl = [{**s_, "not_id": sac_.id} if not s_.get("zone") and not s_.get("players_only") else s_ for s_ in sl]
         tg_ = first_legal_aim(sn, sl)
         if tg_ is None:
             return
