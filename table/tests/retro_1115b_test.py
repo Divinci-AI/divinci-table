@@ -85,8 +85,9 @@ def first_player_chooses():
     try:
         t.claim()
         ph = t.phase()
-        check(ph.get("player") is None and (ph.get("first_player") or {}).get("seat") is None,
-              "before START nothing is decided (the launcher's pick is read when the game starts)", ph.get("first_player"))
+        fp0 = ph.get("first_player") or {}
+        check(ph.get("player") is None and fp0.get("seat") == C and fp0.get("choose") and not fp0.get("pending"),
+              "before START the launcher's pick is already on the table (retro 2026-11-16: it was read only by START), not yet asked", fp0)
         c, d = t.press_start(M)
         ph = t.phase()
         fp = ph.get("first_player") or {}

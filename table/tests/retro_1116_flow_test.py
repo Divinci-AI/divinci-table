@@ -6,6 +6,11 @@ game's: 8800, 8801, 8820, 8830, 8883 are refused), through the route a player us
                 server log says "refused-end: <seat> …" and the public log a `refused` event under THAT seat's name (it used to be the first
                 seat's, or nothing at all for a refusal outside the engine, e.g. a page whose key is no longer this table's)
 
+  first-env     TABLE_FIRST=<seat>:choose is on the table from the moment it comes up (GET /api/phase first_player), and a start that is
+                not START (the 🎲 "Who goes first?" roll on /me, /table, /stage, `tablectl highroll`) is refused while it is set: it used to
+                roll, so the game opened with the roll's winner and no play/draw question (Sam vs Fusion, Sam's turn first). The 1v1 case:
+                a person chooses, the AI pilot (the autopilot) presses START
+
     PYTHONDONTWRITEBYTECODE=1 TABLE_NO_VOICE=1 NO_GEMMA=1 HF_HUB_OFFLINE=1 python3 table/tests/retro_1116_flow_test.py
     R1116F_ONLY="combat|first"   only the sections whose name contains one of these
 """
@@ -20,6 +25,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(HERE), str(HERE / "tests")]
 sys.dont_write_bytecode = True
+import json  # noqa: E402
+import urllib.request  # noqa: E402
 import combat_v6_test as V  # noqa: E402  (its Table: seats TestA and TestB on a free port; importing it runs nothing)
 
 R, check = V.R, V.check
@@ -88,7 +95,53 @@ def stale_combat():
         t.stop()
 
 
-SECTIONS = [("stale-combat: the combat record and a refused End", stale_combat)]
+def as_autopilot(t, seat, action, **body):
+    """A move from the seat's key as claude_autopilot.py sends it (X-Seat-Driver: autopilot)."""
+    r = urllib.request.Request(t.b + f"/api/brain/{action}", method="POST", data=json.dumps({"seat": seat, **body}).encode(),
+                               headers={"Content-Type": "application/json", "X-Seat-Key": t.keys[seat], "X-Seat-Driver": "autopilot"})
+    try:
+        with urllib.request.urlopen(r, timeout=30) as x:
+            return x.status, json.loads(x.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+
+
+def first_env():
+    # Sam (a person, TestB) lost game 1 and chooses; Fusion (TestA, the autopilot) is the launcher's starter
+    t = Table(env={"TABLE_FIRST": f"{B}:choose", "TABLE_FIRST_REASON": f"{B} lost game 1", "TABLE_HIGHROLL": "table", "TABLE_MULLIGAN": "on",
+                   "TABLE_MULLIGAN_SECS": "0"})
+    try:
+        t.claim()
+        t.call("POST", "/api/phase/windows", {"on": False, "by": "host"}, host=False)
+        t.call("POST", "/api/seat/played-by", {"seat": A, "kind": "autopilot"})
+        fp = t.phase().get("first_player") or {}
+        check(t.phase().get("player") is None and fp.get("seat") == B and fp.get("choose") and not fp.get("pending"),
+              "the table comes up with TABLE_FIRST on it: /api/phase first_player names TestB, who chooses (not asked until START)", fp)
+        c, d = t.call("POST", "/api/highroll/start", {"mode": "physical", "sides": 20, "by": B}, key=t.keys[B])
+        hr = t.call("GET", "/api/highroll")[1]
+        check(c == 409 and "no high roll this game" in str(d.get("error")) and not hr.get("mode") and (t.phase().get("first_player") or {}).get("seat") == B,
+              "the 🎲 roll is refused while the launcher's pick stands, and says why; no roll starts", (c, d.get("error"), hr.get("mode")))
+        c, d = t.call("POST", "/api/highroll/start", {"mode": "table", "sides": 20, "by": "host"})
+        check(c == 409 and t.phase().get("player") is None, "…from the host's token too (tablectl highroll)", (c, d.get("error")))
+        c, d = t.call("POST", "/api/phase/next", {"by": A, "key": t.keys[A]}, key=t.keys[A])   # the launcher's START, as the AI seat
+        ph = t.phase()
+        check(c == 202 and (ph.get("first_player") or {}).get("pending") and ph.get("player") is None,
+              "START (pressed for the AI seat): TestB is asked to play or draw; no turn yet", (c, d.get("error"), ph.get("first_player")))
+        c, d = t.raw(B, "playdraw", choice="play")
+        ph = t.phase()
+        check(c == 200 and (ph.get("mulligan") or {}).get("on") and (ph.get("mulligan") or {}).get("first") == B and ph.get("player") is None,
+              "TestB plays first: the opening-hand step opens, TestB first", (c, d.get("error"), ph.get("mulligan")))
+        for n in (A, B):
+            t.raw(n, "keep")
+        ph = t.wait(lambda p: p.get("player") == B)
+        check(ph.get("player") == B and (t.call("GET", "/api/highroll")[1].get("mode") == "host"), "both kept: TestB's turn, decided by the pick, not a roll",
+              (ph.get("player"), t.call("GET", "/api/highroll")[1].get("mode")))
+    finally:
+        t.stop()
+
+
+SECTIONS = [("stale-combat: the combat record and a refused End", stale_combat),
+            ("first-env: TABLE_FIRST from the start, and no roll past it", first_env)]
 
 
 def main():

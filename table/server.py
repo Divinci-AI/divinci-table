@@ -2677,6 +2677,12 @@ def highroll_start(mode: str, sides: int, by: str) -> tuple[int, dict]:
     fair.die_roll — published, so anyone can recompute it. Ties re-roll among the tied players."""
     if match_on() and MATCH.games:                    # a match rolls ONCE, before game 1 (2026-11-14: game 2 rolled; the loser should have been asked)
         return 409, {**highroll_public(), "error": "no roll after game 1 of a match: the loser of the previous game chooses to play or draw first"}
+    firstpick_from_env()
+    if FIRSTPICK.get("seat") and not HIGHROLL.get("winner"):   # the host (or the launcher's TABLE_FIRST) set who goes first: no roll (retro 2026-11-16)
+        fp_ = FIRSTPICK
+        return 409, {**highroll_public(), "first_player": firstpick_public(),
+                     "error": (f"no high roll this game: {fp_['seat']} " + ("chooses to play or draw" if fp_.get("choose") else "goes first")
+                               + (f" ({fp_['reason']})" if fp_.get("reason") else "") + ". Press START")}
     if HIGHROLL.get("winner"):                        # one roll per game: no re-rolling until a result suits
         return 409, {**highroll_public(), "error": f"already rolled — {HIGHROLL['winner']} goes first"}
     if PHASE["player"] is not None:
@@ -8528,6 +8534,11 @@ signal.signal(signal.SIGINT, _shutdown)
 
 if args.restore:
     restore(args.restore)
+try:                                                    # TABLE_FIRST is read as the table comes up (retro 2026-11-16: it was read only by START, so
+    with PHASE_LOCK:                                    # /api/phase said first_player None until then, and a start that is not START, the 🎲 roll,
+        firstpick_from_env()                            # never read it at all: the game opened with a roll and no play/draw question)
+except Exception as _e:                                 # noqa: BLE001 — a bad TABLE_FIRST must never stop the table coming up
+    print(f"TABLE_FIRST: {_e}", file=sys.stderr, flush=True)
 if not CLOUD and os.environ.get("TABLE_NO_VOICE") != "1":   # agent tables (TABLE_NO_VOICE=1) skip the speech models:
     threading.Thread(target=_warm, daemon=True).start()   # ~500 MB per table with them (multi_table_probe); loaded on first use
 
