@@ -11,6 +11,11 @@ game's: 8800, 8801, 8820, 8830, 8883 are refused), through the route a player us
                 roll, so the game opened with the roll's winner and no play/draw question (Sam vs Fusion, Sam's turn first). The 1v1 case:
                 a person chooses, the AI pilot (the autopilot) presses START
 
+  first-mull    every person gets the opening-hand decision before the first turn, whoever chose and however fast: game 2 (TABLE_FIRST=
+                Claude:choose, Claude the autopilot, Michael a person) began Claude's turn before Michael had kept. The autopilot chooser plays at
+                once and keeps at once, pilot auto-begin is on, and the first turn still waits for the person's keep; a host-token `begin`
+                (tablectl, an agent with the table's token) can't start it early either; the same when the person chooses (draw)
+
     PYTHONDONTWRITEBYTECODE=1 TABLE_NO_VOICE=1 NO_GEMMA=1 HF_HUB_OFFLINE=1 python3 table/tests/retro_1116_flow_test.py
     R1116F_ONLY="combat|first"   only the sections whose name contains one of these
 """
@@ -140,8 +145,53 @@ def first_env():
         t.stop()
 
 
+def first_mull_one(chooser, choice, first):
+    t = Table(env={"TABLE_FIRST": f"{chooser}:choose", "TABLE_HIGHROLL": "table", "TABLE_MULLIGAN": "on", "TABLE_MULLIGAN_SECS": "0"})
+    other = B if first == A else A
+    try:
+        t.claim()
+        t.call("POST", "/api/phase/windows", {"on": False, "by": "host"}, host=False)
+        t.call("POST", "/api/seat/played-by", {"seat": A, "kind": "autopilot"})       # TestA: the AI pilot (claude_autopilot); TestB a person
+        c, d = as_autopilot(t, A, "say", text="good luck")                             # (the autopilot has been at its seat since the launch)
+        c, d = t.call("POST", "/api/phase/next", {"by": A, "key": t.keys[A]}, key=t.keys[A])   # the launcher's START, for the AI seat
+        if chooser == B:
+            check(c == 202 and (t.phase().get("first_player") or {}).get("pending"), f"START: {B} (the person) is asked to play or draw", (c, d.get("error")))
+            c, d = t.raw(B, "playdraw", choice=choice)
+            check(c == 200, f"{B} answers {choice}", (c, d.get("error")))
+        ph = t.phase()
+        check((ph.get("mulligan") or {}).get("on") and (ph.get("mulligan") or {}).get("first") == first and ph.get("player") is None,
+              f"{chooser} chose to {choice}: {first} goes first, and the opening-hand step is open with no turn yet", (ph.get("player"), ph.get("mulligan"), ph.get("first_player")))
+        c, d = as_autopilot(t, A, "keep")
+        check(c == 200, "the autopilot keeps at once", (c, d.get("error")))
+        c, d = t.call("POST", "/api/brain/begin", {"seat": first})                     # a host-token begin (tablectl begin, an agent with the token)
+        time.sleep(2.5)                                                                # (pilot auto-begin runs every second)
+        ph = t.phase()
+        check(c == 409 and "opening hands come first" in str(d.get("error")) and ph.get("player") is None and (ph.get("mulligan") or {}).get("waiting") == [B],
+              f"the host's begin for {first} is refused, and the first turn waits for {B}'s keep (pilot auto-begin on)", (c, d.get("error"), ph.get("player"), ph.get("mulligan")))
+        c, d = t.raw(first, "begin")
+        check(c == 409 and t.phase().get("player") is None, f"…{first}'s own key can't begin it either", (c, d.get("error")))
+        m = (t.state(B).get("mulligan") or {})
+        check(m.get("open") and not m.get("kept") and m.get("can_mulligan"), f"{B}'s own page is offered keep or mulligan", m)
+        c, d = t.raw(B, "mulligan")
+        c2, d2 = t.raw(B, "keep", bottom=[t.state(B)["hand"][0]["name"]])
+        check(c == 200 and c2 == 200, f"{B} mulligans once and keeps six", (c, d.get("error"), c2, d2.get("error")))
+        ph = t.wait(lambda p: p.get("player") == first and p.get("begun"))
+        check(ph.get("player") == first and ph.get("begun"), f"only now does {first}'s first turn begin", (ph.get("player"), ph.get("step")))
+        check(len(t.state(B)["hand"]) == 6, f"{B} plays with the six kept", len(t.state(B)["hand"]))
+    finally:
+        t.stop()
+
+
+def first_mull():
+    print("  the autopilot chooses (and plays at once)")
+    first_mull_one(A, "play", A)
+    print("  the person chooses: draw")
+    first_mull_one(B, "draw", A)
+
+
 SECTIONS = [("stale-combat: the combat record and a refused End", stale_combat),
-            ("first-env: TABLE_FIRST from the start, and no roll past it", first_env)]
+            ("first-env: TABLE_FIRST from the start, and no roll past it", first_env),
+            ("first-mull: every person keeps or mulligans before the first turn", first_mull)]
 
 
 def main():

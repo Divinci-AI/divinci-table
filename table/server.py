@@ -1576,7 +1576,17 @@ def begin_refusal(seat_name: str, host: bool = False) -> str | None:
     are the caller's. Before the game starts only the host's brain may begin (a solo engine game with no turn order, as
     brain_e2e plays); a pilot doing so would make itself the first player and skip the high roll."""
     if PHASE["player"] is None:
-        return None if host else START_HINT
+        if not host:
+            return START_HINT
+        # (retro 2026-11-16, game 2: the first turn began before Michael had his opening hand.) The host's begin is for a solo engine game
+        # nobody STARTed; once the first player is being decided (a high roll, a host or launcher pick, its play/draw question) or the
+        # opening-hand step is open, the first turn is the mulligan step's to start (mull_check_done), when every seat has kept.
+        if MULL.get("on") or HIGHROLL.get("winner") or HIGHROLL.get("mode") or CEREMONY.get("on") \
+                or (FIRSTPICK.get("seat") and FIRSTPICK.get("choice") is None and FIRSTPICK.get("asked")):
+            waiting = mull_waiting() if MULL.get("on") else []
+            return ("the opening hands come first: the first turn begins when every player has kept"
+                    + (f" (waiting on {', '.join(waiting)})" if waiting else ""))
+        return None
     if PHASE["player"] != seat_name and on_turn(seat_name):   # 2HG: the lead's teammate begins its own untap/draw, once
         if seat_name in TEAM_TURN["begun"]:
             return f"{seat_name} already began this turn"
