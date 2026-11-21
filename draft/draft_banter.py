@@ -181,10 +181,24 @@ class HostVoice:
     picks it up. One line at a time, never more than 3 waiting; the text goes in on stdin (never as an argument). A host-only switch
     mutes it. `say` failing or missing is ignored: speech never touches the draft."""
 
-    def __init__(self, enabled: bool = True):
+    def __init__(self, enabled: bool = True, guard=None):
         self.enabled = enabled
         self.q: queue.Queue = queue.Queue(maxsize=3)
+        self.kale = None                                    # TABLE_VOICE_ENGINE=kale: the Kale speaker (table/kale_voice.py), made on first use
+        self.guard = guard                                  # guard(text) truthy: never spoken, by any engine (the stream's card-name guard)
         threading.Thread(target=self._run, daemon=True).start()
+
+    def _kale_speaker(self):
+        """The Kale speaker, or None when table/kale_voice.py cannot be imported (the draft then speaks with `say`, as before)."""
+        if self.kale is None:
+            try:
+                import sys
+                sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "table"))
+                import kale_voice
+                self.kale = kale_voice.Speaker(say_cmd=SAY_CMD, say_voices=VOICES, guard=self.guard)
+            except Exception:                               # noqa: BLE001
+                self.kale = False
+        return self.kale or None
 
     def speak(self, who: str, text: str) -> None:
         if not self.enabled or who not in VOICES:
@@ -200,6 +214,15 @@ class HostVoice:
             who, text = self.q.get()
             if not self.enabled:
                 continue
+            if self.guard is not None and self.guard(text):
+                continue
+            if os.environ.get("TABLE_VOICE_ENGINE", "").strip().lower() == "off":
+                continue
+            if os.environ.get("TABLE_VOICE_ENGINE", "").strip().lower() == "kale":
+                sp = self._kale_speaker()
+                if sp is not None:
+                    sp.say_line(who, text)                  # Kale; on any Kale failure it speaks the line with `say` itself
+                    continue
             try:
                 subprocess.run([SAY_CMD, "-v", VOICES[who], "-f", "-"], input=text.encode(), timeout=40,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

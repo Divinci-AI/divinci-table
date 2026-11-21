@@ -4110,6 +4110,12 @@ def emit(event_type: str, **fields) -> dict:
         del EVENTS[:-3000]
         EV_COND.notify_all()
         _append("events.jsonl", e)                    # the public stream, persisted
+    if event_type == "say" and os.environ.get("TABLE_VOICE_ENGINE", "").strip().lower() == "kale":
+        try:                                          # opt-in: an AI seat's line in its Kale voice, locally (kale_voice.py; queued, never blocks)
+            import kale_voice
+            kale_voice.speak_event(e, is_bot)         # (the pages' own speech is the "speak" tick: untick it when the table speaks)
+        except Exception:                             # noqa: BLE001 — a voice must never stop a game
+            pass
     if event_type == "phase" and not fields.get("rewound"):
         rewind_mark(e)                                 # the start of a step: a point BACK can return to
     if event_type == "attention" and fields.get("kind") == "attacked":

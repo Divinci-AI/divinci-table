@@ -195,7 +195,7 @@ class Draft:
         self.banter = draft_banter.Banter([c["name"] for c in self.cards.values() if c.get("set") == "trk"],
                                           LIVE / "draft-banter.jsonl", NAMES, set(HUMANS.values()))
         self.chat_at: dict[int, float] = {}
-        self.voice = draft_banter.HostVoice(enabled=True)
+        self.voice = draft_banter.HostVoice(enabled=True, guard=lambda t: self.banter.names_card(t, strict=True))   # (a second look: a line that names a card is never spoken)
         self.banter.on_line = lambda e: self.voice.speak(e["who"], e["text"]) if not self.quiet else None
         self.decks: dict[int, dict] | None = None  # after the draft: seat -> {"main": {card id: n}, "basics": {land: n}}
         self.ready: set[int] = set()               # seats that pressed "I'm ready" on a legal deck (saved with the decks)
