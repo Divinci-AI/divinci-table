@@ -1835,8 +1835,27 @@ $("start").onclick = async () => {
 // A real pass: it names the step it was looking at, so a press that arrives after the table moved on is refused, not applied to the next step.
 const passNow = async () => { await refreshPhase(); return act("pass", PH && PH.player ? { player: PH.player, step: PH.step } : {}); };
 $("pass").onclick = () => { alert = null; passNow(); };
-$("end").onclick = () => { const w = endWarning(); if (w && Date.now() - endArmed > 8000) { endArmed = Date.now(); $("err").textContent = w; window.TableSfx && TableSfx.fx("hold"); return; }
-  endArmed = 0; lastAttack = []; attackers.clear(); act("end", { text: "That's my turn." }); };
+// retro 2026-11-16 (Sam's End): a press of End always does something you can see. Either it goes to the table (and a refusal comes back in
+// words), or the page says why it did not send it: not your turn, your seat isn't loaded, or "you still can …" (then a second press, any time in
+// the same step, ends the turn: the warning used to expire after 8 s, so a second press a little later only warned again, and nothing was sent).
+// End is never a dead (disabled) button: a disabled button swallows the press with no word at all.
+function endLocalRefusal() {
+  if (!me()) return "Claim your seat first (👤, top right): End is sent with your seat's key.";
+  if (window.TableSeat && TableSeat.dead && TableSeat.dead()) return TableSeat.staleText;
+  if (!S) return "Your hand hasn't loaded yet (the table didn't answer this page with your seat): End wasn't sent. Reload this page if it stays.";
+  if (!PH || !PH.player) return "The game hasn't started: there is no turn to end.";
+  if (PH.player !== S.seat) return `It's ${PH.player}'s turn, not yours: End is for your own turn.`;
+  return "";
+}
+function endSay(t) { $("err").textContent = t; handToast(`<span data-endsay>${esc(t)}</span>`, 8000); }   // beside the button, and where a phone sees it
+$("end").onclick = async () => {
+  const no = endLocalRefusal(); if (no) { endSay(no); window.TableSfx && TableSfx.fx("error"); return; }
+  const w = endWarning(), here = `${PH.player}|${PH.step}`;
+  if (w && endArmed !== here) { endArmed = here; endSay(w); window.TableSfx && TableSfx.fx("hold"); return; }
+  endArmed = 0; lastAttack = []; attackers.clear();
+  const r = await act("end", { text: "That's my turn." });
+  if (!r && $("err").textContent) endSay($("err").textContent);          // the table's refusal, where it can be seen
+};
 async function poll() {
   try {
     const r = await (await fetch("/api/events?since=" + since)).json();
@@ -1888,7 +1907,7 @@ async function refreshPhase() {
     $("phase").textContent = p.player ? `${p.player} · ${p.step}` + (ps.next ? ` · waiting on ${ps.next}${ps.seconds_left != null ? ` (${Math.ceil(ps.seconds_left)}s${mine ? " — then the table passes for you" : ""})` : ""}` : "") : "game not started";
     $("startrow").style.display = p.player || !me() || (p.mulligan && p.mulligan.on) || (p.first_player && p.first_player.pending) ? "none" : ""; } catch {}
   drawPlayDraw(); buttons(); drawPrio(); drawHeld(); drawZone();
-  { const mt = !!(S && PH && PH.player === S.seat); const eb = $("end"); if (eb) { eb.disabled = !mt; eb.title = mt ? "" : "not your turn"; } if (S && mt !== myTurnShown) { myTurnShown = mt; draw(); } }
+  { const mt = !!(S && PH && PH.player === S.seat); const eb = $("end"); if (eb) { eb.disabled = false; eb.dataset.notmine = mt ? "" : "1"; eb.style.opacity = mt ? "" : ".55"; eb.title = mt ? "" : (endLocalRefusal() || "not your turn"); } if (S && mt !== myTurnShown) { myTurnShown = mt; draw(); } }
   if (canUntap() !== uiUntap) { uiUntap = canUntap(); if (S) draw(); }   // Untap appears / goes away with the step
 }
 // T17: the one priority prompt is the chip urgent.js pins to the top (countdown, Pass, bell: the same POST /api/brain/pass this page's Pass made).

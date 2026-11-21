@@ -1726,7 +1726,9 @@ def in_combat(owner, p) -> bool:
 
 
 def combat_reset():
-    COMBAT.update(pending=[], hits=[], human=[], used=set(), announced={}, dealt={})
+    # (retro 2026-11-16: "decl" was left out, so a finished attack stayed on the public record into the next player's turn: Michael's
+    # attack, stage done, still in /api/phase's combat while Sam was at his own declare-attackers step.)
+    COMBAT.update(pending=[], hits=[], human=[], used=set(), announced={}, dealt={}, decl={})
 
 
 def combat_flush(attacker_seat: str | None = None):
@@ -1789,7 +1791,9 @@ def combat_decl(sn: str | None):
     """This seat's attack declaration of ITS CURRENT turn, or None. (A declaration of an earlier turn is history.)"""
     d = (COMBAT.get("decl") or {}).get(sn)
     v = VPS.get(sn)
-    return d if d and v is not None and d.get("turn") == v.turn else None
+    # on turn as well: the seat's own turn counter does not move during the next player's turn, so `turn` alone kept a finished
+    # attack "current" for a whole turn after it (a game restored mid-turn from an older save can still carry one)
+    return d if d and v is not None and d.get("turn") == v.turn and on_turn(sn) else None
 
 
 def combat_entries(sn: str) -> list:
@@ -5930,12 +5934,15 @@ class H(BaseHTTPRequestHandler):
 
     def handle_one_request(self):
         self._answered = False
+        self._act, self._refused_said = None, False          # (one handler serves every request of a kept-alive connection)
         super().handle_one_request()
         if self.command and not self._answered:          # a path that returned without answering: under HTTP/1.0
             self.close_connection = True                 # the close told the client; under keep-alive it would wait
 
     def _send(self, code, obj=None, body=None, ctype="application/json"):
         self._last_code = code                             # what this request answered (the pilot route asks: did the action happen?)
+        if code >= 400 and getattr(self, "_act", None):
+            self._refused_end_any(code, obj)
         data = body if body is not None else json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
@@ -7179,6 +7186,7 @@ class H(BaseHTTPRequestHandler):
             if self.path.startswith("/api/brain/"):
                 b = self._json()
                 sn = seat(b.get("seat"))
+                self._act = [sn or str(b.get("seat") or "")[:30], self.path.rsplit("/", 1)[-1]]   # who and what: _refused and the refused-End line (_send)
                 pilot = not self._brain_ok()
                 if pilot and not self._pilot_ok(sn):
                     return self._send(403, {"error": "brain token required"})
@@ -7271,6 +7279,7 @@ class H(BaseHTTPRequestHandler):
                         stp = STEPS[PHASE["step"]]
                         if stp in ("end step", "cleanup"):
                             act = "end"                 # the last press of the bar is End turn
+                            self._act[1] = "end"
                         elif stp in ("untap", "upkeep", "draw") and not PHASE.get("begun") and args.pilot_auto_begin == "on":
                             return self._send(409, {**phase_public(), "error": "your turn is starting (untap, upkeep, draw): main 1 comes by itself"})
                         elif stp in ("declare attackers", "declare blockers"):
@@ -7558,15 +7567,41 @@ class H(BaseHTTPRequestHandler):
     def _refused(self, action, kind, why):
         """An action the table refused, for the integrity audit (table/audit.py): the rate of refusals is the
         nearest thing we log to 'tried something it should not'. `why` is the engine's message, cut short."""
-        _append("brain.jsonl", {"ts": round(time.time(), 2), "seat": getattr(VP, "name", None), "action": action,
+        # the seat the request names (retro 2026-11-16): most refusals happen before `acting(seat)`, where VP is still the FIRST seat, so a
+        # refusal of Sam's End was logged under another seat's name, and the (seat, action, kind) once-a-minute key hid it as that seat's
+        who_ = (getattr(self, "_act", None) or [None])[0] or getattr(VP, "name", None)
+        self._refused_said = True
+        _append("brain.jsonl", {"ts": round(time.time(), 2), "seat": who_, "action": action,
                                 "refused": kind, "why": str(why)[:160]})
+        if action == "end":
+            print(f"refused-end: {who_} pressed End: refused ({kind}): {str(why)[:160]}", file=sys.stderr, flush=True)
         # R24: the public log can say that a seat was refused (never why: the engine's message can name a card in a hand), once a minute per
         # (seat, action, kind), so "never tried" and "tried and was told no" are different things in the retro
-        key_ = (getattr(VP, "name", None), action, kind)
+        key_ = (who_, action, kind)
         now_ = time.time()
-        if now_ - REFUSED_SEEN.get(key_, 0) > 60:
+        if now_ - REFUSED_SEEN.get(key_, 0) > (15 if action == "end" else 60):
             REFUSED_SEEN[key_] = now_
-            emit("refused", seat=getattr(VP, "name", None), action=action, kind=kind)
+            emit("refused", seat=who_, action=action, kind=kind)
+
+    def _refused_end_any(self, code: int, obj):
+        """Every End a seat's key sends that the table does not carry out leaves a line (retro 2026-11-16: Sam's End left nothing at all, not even
+        a refusal, so "never pressed" and "pressed and told no" looked the same). The refusals that go through _refused say so there; the rest
+        (a wait for another seat's choice, a held spell, the autopilot yielding, a bad key, the rate limit) are said here. Public: the kind only."""
+        act_ = getattr(self, "_act", None)
+        if not act_ or act_[1] != "end" or code < 400 or getattr(self, "_refused_said", False):
+            return
+        self._refused_said = True
+        err = str(obj.get("error") or "") if isinstance(obj, dict) else ""
+        kind = "waiting" if code == 409 and isinstance(obj, dict) and obj.get("waiting") else f"http-{code}"
+        try:
+            _append("brain.jsonl", {"ts": round(time.time(), 2), "seat": act_[0], "action": "end", "refused": kind, "why": err[:160]})
+        except Exception:                                  # noqa: BLE001 — a log line must never break the answer
+            pass
+        print(f"refused-end: {act_[0]} pressed End: refused ({kind}): {err[:160]}", file=sys.stderr, flush=True)
+        key_ = (act_[0], "end", kind)
+        if time.time() - REFUSED_SEEN.get(key_, 0) > 15:
+            REFUSED_SEEN[key_] = time.time()
+            emit("refused", seat=act_[0], action="end", kind=kind)
 
     def _audit_entered(self, before, ev0, action):
         """R18: every permanent that enters the acting seat's battlefield is named in the public log by the end of the request that put it there
