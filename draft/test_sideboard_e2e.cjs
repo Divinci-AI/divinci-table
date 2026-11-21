@@ -37,6 +37,7 @@ const SLINK = "http://127.0.0.1:18898/me?player=Sam#key=SCRATCH-KEY-2";
     await page.waitForSelector("#rdyb.join", { timeout: 8000 });
     check(!(await page.isVisible("#sbbar")), "game 1 is on: no sideboard banner, and the Join the match button shows");
 
+    await page.evaluate(() => scrollTo(0, 700));                                     // reading the deck, far down the page, when the game ends
     // the table says Michael's game is over
     check((await host("/api/match/game-over", { player: "Michael", game: "e2e-game-1", winner: "Sam" })).new === true, "the host reports Michael's game 1 over");
     await page.waitForSelector("#sbbar", { state: "visible", timeout: 8000 });
