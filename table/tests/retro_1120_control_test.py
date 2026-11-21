@@ -246,6 +246,13 @@ def e_person():
     sam.hand.append(c)
     said = sam.cast("x", c, [], False, lambda *a: None, aim=[{"perm": h, "owner": cl}])
     check(h in cl.battlefield and "mana value 6" in said, "aimed at mana value 6: not a legal target, nothing happens", said)
+    # not a creature now (a Spacecraft below its station threshold): checked by what it IS when it resolves
+    sam, cl, mi = three(asks=True)
+    sh = give(cl, "Class-F Shuttlecraft")
+    c = card(WORF)
+    sam.hand.append(c)
+    said = sam.cast("x", c, [], False, lambda *a: None, aim=[{"perm": sh, "owner": cl}])
+    check(sh in cl.battlefield and "isn't a creature" in said, "aimed at a Class-F Shuttlecraft that is not a creature: not a legal target, nothing happens", said)
     # the target is gone when it resolves
     sam, cl, mi = three(asks=True)
     p1 = give(cl, PATROL)
