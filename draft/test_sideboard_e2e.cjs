@@ -1,6 +1,6 @@
 // Sideboarding between games, in a real browser at phone size (390x844). A scratch draft server (e2e_serve.py: a finished draft, its own LIVE
 // folder, a free loopback port) and a simulated finished game: the host route says Michael's game is over.
-//   DRAFT_CARDS_JSON=~/.divinci/star-trek-mtg/cards.json PW=/Users/michael/Documents/server/workspace/clients/tests/node_modules/@playwright/test \
+//   DRAFT_CARDS_JSON=~/.divinci/star-trek-mtg/cards.json PW=<path to a node_modules/@playwright/test with browsers installed> \
 //     node draft/test_sideboard_e2e.cjs
 // Never touches ports 8800, 8801, 8820, 8830, 8883 (the draft server binds port 0) and never reads the real live/ folder.
 const fs = require("fs");
