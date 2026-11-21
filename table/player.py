@@ -834,6 +834,7 @@ class VirtualPlayer:
             if p.is_("Land"):
                 said += self.land_entered(p)              # its own "When this land enters", and Landfall
             said += self.enter_effects(p, lambda card, cands: max(cands, key=lambda k: self.stats(k)[0]))
+            said += self.saga_entered(p)
         return said
 
     def creature_types(self, exclude: str | None = None) -> set[str]:
@@ -1323,6 +1324,14 @@ class VirtualPlayer:
             self.move(f"#{p.id}", "graveyard")
             said.append(f"{p.name} is done: it goes to the graveyard.")
         return said
+
+    def saga_entered(self, p: Perm) -> list[str]:
+        """A Saga entering the battlefield by ANY route (cast, a host `put`, a free cast, a return from the graveyard or exile, a blink: each makes a
+        new object) gets its first lore counter and chapter I. Retro 2026-11-16: a Saga put onto the battlefield sat at lore 0 with no chapter I.
+        Only a Saga with no lore yet, so a route that already ticked it can't tick it twice."""
+        if "Saga" not in (p.card.get("subtypes") or []) or p.face_down or p.lore or p not in self.battlefield:
+            return []
+        return self.saga_tick(p)
 
     def face_dilemma(self) -> list[str]:
         """"You face a dilemma as you choose one or more modes for a spell or ability." Every "Whenever you face a dilemma" on this seat hears it, and the turn's
@@ -1984,6 +1993,7 @@ class VirtualPlayer:
                 q = Perm(card, sick=True)
                 owner.battlefield.append(q)
                 said.append(f"{card['name']} returns to the battlefield.")
+                said += owner.saga_entered(q)
             return said or ["Nothing was exiled with it."]
         # ── the others (the server knows who they are, and whose life it is to change) ──
         m = re.fullmatch(r"(.+?) deals? (\d+) damage to each opponent", t, re.I) or re.fullmatch(r"()each opponent (?:loses) (\d+) life", t, re.I)
@@ -2122,7 +2132,8 @@ class VirtualPlayer:
                 q = Perm(c, sick="Haste" not in printed_keywords(c))
                 o.battlefield.append(q)
                 lands_ = o.land_entered(q) if q.is_("Land") else []        # a land back from the graveyard enters like any land (R10)
-                return [f"{c['name']} returns to the battlefield."] + left_ + lands_ + o.enter_effects(q, lambda card, cands: max(cands, key=lambda k: o.stats(k)[0]))
+                return [f"{c['name']} returns to the battlefield."] + left_ + lands_ + o.enter_effects(q, lambda card, cands: max(cands, key=lambda k: o.stats(k)[0])) \
+                    + o.saga_entered(q)
             if kind == "tutor":
                 o.library.remove(c)
                 to_field = m.group(3).lower().startswith("onto")
@@ -3141,8 +3152,7 @@ class VirtualPlayer:
             self.__dict__["etb_aim"] = list(aim or [])          # what the player aimed its enters trigger at
             said += self.enter_effects(p, choose_target)
             self.__dict__["etb_aim"] = []
-            if "Saga" in (c.get("subtypes") or []):
-                said += self.saga_tick(p)
+            said += self.saga_entered(p)
             if p.is_("Enchantment"):
                 said += self.on_enchantment_enters(p)
             if re.search(r"When you cast this spell, copy it", c.get("text") or ""):
@@ -4250,6 +4260,7 @@ def _manual(cls):
             said.append(f"{card['name']} returns to the battlefield under {o.name}'s control ({src.name} left the battlefield).")
             said += o.creature_entered(q)
             said += o.enter_effects(q, lambda card_, cands, o=o: max(cands, key=lambda k: o.stats(k)[0]))
+            said += o.saga_entered(q)
             if q.is_("Enchantment"):
                 said += o.on_enchantment_enters(q)
             for x in said:
@@ -4373,7 +4384,7 @@ def _manual(cls):
         if to == "battlefield":
             q = Perm(c, sick="Haste" not in printed_keywords(c))
             self.battlefield.append(q)
-            more = (self.land_entered(q) if q.is_("Land") else []) + self.creature_entered(q)
+            more = (self.land_entered(q) if q.is_("Land") else []) + self.creature_entered(q) + self.saga_entered(q)
         else:
             {"hand": self.hand, "graveyard": self.graveyard, "exile": self.exile_zone()}.get(to, self.library).append(c) if to != "library-bottom" \
                 else self.library.insert(0, c)
@@ -4437,6 +4448,7 @@ def _manual(cls):
         if p.is_("Land"):
             said += self.land_enters(p)                    # R10: a land put onto the battlefield does its own enters text (Landfall is left to the cards' own routes: this is also the host's set-up tool)
         said += self.enter_effects(p, lambda card, cands: max(cands, key=lambda k: self.stats(k)[0]))
+        said += self.saga_entered(p)                       # retro 2026-11-16: a Saga put onto the battlefield gets its lore counter and chapter I
         if p.is_("Enchantment"):
             said += self.on_enchantment_enters(p)
         return said
@@ -4464,6 +4476,7 @@ def _manual(cls):
         if q.is_("Land"):
             said += self.land_entered(q)
         said += self.enter_effects(q, lambda card, cands: max(cands, key=lambda k: self.stats(k)[0]))
+        said += self.saga_entered(q)                       # a new object: a Saga starts over at chapter I
         return said
 
     # ── face-down cards: disguise, morph, megamorph, manifest, cloak ───────────────────────

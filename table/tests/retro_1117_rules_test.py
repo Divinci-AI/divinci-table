@@ -1,5 +1,6 @@
-"""Game retro 2026-11-16/17 (the Star Trek set), three rules the table got wrong, each found live:
+"""Game retro 2026-11-16/17 (the Star Trek set), four rules the table got wrong, each found live:
 
+  S  a Saga put onto the battlefield (a host `put`, the discover free cast, a blink, a return) entered with lore 0 and no chapter I.
   T  He's Dead, Jim destroyed a Class-F Shuttlecraft below its station threshold (not a creature). A creature-targeting effect checks what the
      permanent is NOW, when it is aimed and again when it resolves; the spoken/attention removal routes check it too.
   P  Astute Terraformer showed 4/4: its activated "{6}: This creature gets +2/+2 until end of turn" was read as a static bonus.
@@ -69,6 +70,28 @@ def onto(v, name, **kw):
 
 # ── D: discover ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 # ── S: a Saga entering by any route ──────────────────────────────────────────────────────────────────────────────────────────────────────────
+def saga_routes():
+    a = seat(C, 40)
+    stack(a, "Plains", "Island", "Forest", "Swamp")
+    a.hand.append(card(AGT))
+    said = " ".join(a.put(AGT))
+    g = perm(a, AGT)
+    check(g is not None and g.lore == 1, "a host put of All Good Things...: lore counter 1 (it was 0)", g and g.lore)
+    check("I draw 2 cards" in said and len(a.hand) == 1 and len(a.library) == 2, "…and chapter I happens (draw two, then exile a card)", said)
+    blinked = " ".join(a.blink(f"#{g.id}"))
+    g2 = perm(a, AGT)
+    check(g2 is not None and g2 is not g and g2.lore == 1 and "lore counter 1" in blinked, "blinked: a new Saga, at chapter I again", (g2 and g2.lore, blinked))
+
+    b = seat(C, 41)                                     # cast: exactly one lore counter (the cast route and the new check don't both tick)
+    stack(b, "Plains", "Island", "Forest", "Swamp")
+    for n in ("Forest", "Forest", "Island", "Island", "Plains"):
+        onto(b, n)
+    b.hand.append(card(AGT))
+    b.manual_cast(AGT)
+    check(perm(b, AGT).lore == 1, "cast from the hand: still exactly one lore counter", perm(b, AGT).lore)
+
+
+
 # ── X: exile from hand, and chapter IV ───────────────────────────────────────────────────────────────────────────────────────────────────────
 # ── T: a creature-targeting effect needs a creature NOW ─────────────────────────────────────────────────────────────────────────────────────
 def target_types():
@@ -134,6 +157,10 @@ def table():
     t = R.Table()
     t.start()                                          # Michael's main 1
     try:
+        g = t.onto(C, AGT)                              # S: a host put of a Saga, on a real table
+        sg = t.perm(C, AGT)
+        check(sg is not None and sg.get("lore") == 1, "a host put of All Good Things...: lore 1 on the table", sg)
+
         sid = t.onto(C, SHUTTLE)                        # T: what Michael's He's Dead, Jim may aim at
         t.lands(M, 4, "Swamp")
         t.hand(M, JIM)
@@ -169,7 +196,8 @@ def table_spoken():
         t.stop()
 
 
-SECTIONS = [("T creature targets by current type", target_types),
+SECTIONS = [("S a Saga entering by any route", saga_routes),
+            ("T creature targets by current type", target_types),
             ("P Astute Terraformer", terraformer),
             ("K kicker sacrifice is not the target", kicker),
             ("table: through the seats' own keys", table),
