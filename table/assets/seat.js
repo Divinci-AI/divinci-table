@@ -13,7 +13,10 @@
   let mine = load();
   // Every tab of this site shares one localStorage entry, but each tab used to copy it into memory once and never look again:
   // a tab opened before you claimed kept asking who you are, and a tab holding an old key kept using it. Follow the shared entry.
-  addEventListener("storage", e => { if (e.key === KEY) { mine = load(); if (mine.key) alive(); chip(); } });   // (a fresh key from another tab: this one is alive again)
+  addEventListener("storage", e => { if (e.key !== KEY) return;           // (a fresh key from another tab: this one is alive again)
+    const nx = load();
+    if (linkSeat && nx.name && nx.name !== linkSeat) return;             // a tab opened from X's seat link stays X's (OBS: one source per player)
+    mine = nx; if (mine.key) alive(); chip(); });
   const post = (p, b) => fetch(p, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b) })
     .then(async r => ({ ok: r.ok, d: await r.json().catch(() => ({})) }));
   // /api/game/id is answered by every table (Magic, chess, D&D, poker); /api/phase is Magic's alone, and asking a D&D or chess table for it
@@ -59,13 +62,25 @@
     try { window.dispatchEvent(new CustomEvent("seat-stale", { detail: { text: STALE_TEXT } })); } catch {}
   }
   function alive() { dead = false; if (deadEl) { deadEl.remove(); deadEl = null; } }
+  // 2026-11-16 retro (OBS): a tab opened from a seat link (?player=X&key=K, or #key=K) keeps K as ITS key for as long as it is open. Every page of
+  // one site shares ONE stored entry, and an OBS scene is several browser sources sharing one profile: another source (or a tab left from an
+  // earlier table) wrote its dead key into that entry, this tab followed it (the storage event), the table refused it, and this tab put the
+  // "key from an earlier table" banner up for good, though the key in its own link still passed /api/seat/check. Before it calls itself dead it
+  // claims again with its link's key; that also writes the good key back for every other tab.
+  let linkKey = "", linkSeat = "";
+  async function rescue(sent) {                        // -> true when this tab's own link key still holds the seat (and is now in use again)
+    if (!linkKey || linkKey === sent || !linkSeat) return false;
+    try { const r = await claim(linkSeat, linkKey); return !!r.ok; } catch { return false; }
+  }
   function verify() {                                  // -> Promise<true | false | null>: the key is good / dead here / couldn't tell (offline: say nothing)
     if (dead) return Promise.resolve(false);
     if (!mine.key) return Promise.resolve(null);
     const sent = mine.key;
     return verifying || (verifying = _rawFetch("/api/seat/check", { method: "POST", headers: { "Content-Type": "application/json", "X-Seat-Key": sent }, body: "{}" })
       .then(async r => { const d = await r.json().catch(() => ({}));
-        if (r.status === 403 && /not a seated player/.test(d.error || "") && mine.key === sent) { markDead(mine.name); return false; }
+        if (r.status === 403 && /not a seated player/.test(d.error || "") && mine.key === sent) {
+          if (await rescue(sent)) return true;
+          markDead(mine.name); return false; }
         return r.ok ? true : null; })
       .catch(() => null).finally(() => { verifying = null; }));
   }
@@ -124,6 +139,7 @@
   // a phone link names its player: claim it (or add this device with ?key=)
   const q = new URLSearchParams(location.search), hq = new URLSearchParams(location.hash.slice(1));
   const qp = q.get("player"), qk = hq.get("key") || q.get("key"), qi = hq.get("invite") || q.get("invite");   // # (new links), ? (old ones)
+  if (qp && qk) { linkKey = qk; linkSeat = qp; }       // (in memory only, never stored: it is this tab's, from its own link)
   let proxied = false;                                  // this page plays a seat someone lent to my player
   const ready = (async () => {
     if (qp && qi) {                                   // an open-market invite: take the seat, hide the token
