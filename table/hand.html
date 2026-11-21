@@ -166,6 +166,30 @@ button.big{min-height:52px;font-size:17px}
 #blstrip .blnote{font-size:12px;color:#ffb38f;margin-left:14px}
 /* the battle line on a phone (2026-11-16): the mat's pairs, which blocker faces which attacker, as a short list at the top of the page while a
    combat is on (from attackers declared until damage is dealt), for the attacking seat and the defending one. Wide screens keep the mat. */
+
+/* 2026-11-20: a phone's Log / Chat dock: a bar above the HUD and a bottom sheet with the public log or the table talk (+ a box to type to the table / the judge). Wide screens keep the old #log panel; the dock is not drawn. */
+#cbar,#cbsheet{display:none}
+@media (max-width:700px){
+  :root{--cb-h:46px}
+  #cbar{display:flex;position:fixed;left:0;right:0;bottom:var(--hud-h,0px);height:var(--cb-h);z-index:9300;gap:8px;padding:5px 8px;box-sizing:border-box;background:#0d1d25f5;border-top:1px solid #d9b46a55}
+  #cbar button{flex:1;margin:0;min-height:36px;position:relative;font-size:15px}
+  #cbar button.hot{box-shadow:0 0 0 2px #f0a868;background:#4a2d0c}
+  .cb-badge{display:none;position:absolute;top:-6px;right:8px;min-width:20px;height:20px;line-height:20px;border-radius:10px;background:#e0523a;color:#fff;font:800 12px system-ui;padding:0 5px;box-sizing:border-box}
+  .cb-badge.on{display:inline-block}
+  #cbsheet.on{display:flex;position:fixed;inset:0;z-index:9998;background:#000a;align-items:flex-end}
+  .cb-box{display:flex;flex-direction:column;width:100%;max-height:72vh;height:72vh;background:var(--bg);border-top:2px solid var(--gold);border-radius:14px 14px 0 0;padding-bottom:env(safe-area-inset-bottom,0)}
+  .cb-head{display:flex;gap:8px;align-items:center;padding:8px 10px;border-bottom:1px solid var(--line)}
+  .cb-head b{flex:1;color:var(--gold-hi);font:800 17px Cinzel,Georgia,serif}.cb-head button{min-height:44px;margin:0}
+  #cblist{flex:1;min-height:0;overflow:auto;padding:6px 12px;-webkit-overflow-scrolling:touch;font-size:15px;line-height:1.35}
+  .cb-row{padding:5px 0;border-top:1px solid #ffffff14;overflow-wrap:anywhere}.cb-row .t{opacity:.5;font-size:11px;margin-right:4px}
+  .cb-row.judge{background:#4a2d0c55;border-radius:6px;padding:5px 6px}.cb-row.mine b{color:#8fd3ff}
+  .cb-send{display:flex;gap:6px;padding:8px 10px;border-top:1px solid var(--line);background:var(--panel)}
+  .cb-send input{flex:1;min-width:0;font-size:16px;min-height:44px;box-sizing:border-box}.cb-send button{min-height:44px;margin:0}
+  .cb-judge{padding:0 10px 8px;background:var(--panel)}.cb-judge button{width:100%;min-height:44px;margin:0}
+  #atkpin.on{bottom:calc(var(--hud-h,0px) + var(--cb-h) + 8px)}
+  #handtoast{bottom:calc(var(--hud-h,50px) + var(--cb-h) + 14px)}
+  main{padding-bottom:calc(80px + var(--pin-h,0px) + var(--cb-h))}
+}
 #blpin{display:none}
 @media (max-width:700px){
   #blpin:not(:empty){display:block;margin:0 0 10px;padding:8px 10px;border-radius:12px;background:#10242d;box-shadow:inset 0 0 0 2px #ff6b4a88}
@@ -268,6 +292,10 @@ body.u-on .tbs [data-s="next"]{display:none}
   <div class="panel"><h2>What happened</h2><div id="log"></div></div>
 </main>
 <div id="swapbar" style="display:none"></div><div id="atkpin"></div><div id="atksheet" style="display:none"></div>
+<div id="cbar" role="toolbar" aria-label="log and table chat"><button data-cb="log" type="button">📜 Log</button><button data-cb="chat" type="button">💬 Chat<span class="cb-badge" id="cbbadge"></span></button></div>
+<div id="cbsheet"><div class="cb-box" role="dialog" aria-label="log and chat"><div class="cb-head"><b id="cbtitle"></b><button type="button" data-cbclose="1">Close</button></div>
+  <div id="cblist"></div><div id="cbsendwrap"><div class="cb-judge"><button type="button" id="cbjudge">⚖ Call the judge</button></div>
+  <div class="cb-send"><input id="cbinput" placeholder="message the table" enterkeyhint="send" autocomplete="off"><button type="button" class="gold" id="cbsend">Send</button></div></div></div></div>
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -1795,7 +1823,7 @@ async function attackSheetGo() {
   else { const e = $("aserr"); if (e) e.textContent = $("err").textContent || "The table refused it."; }
 }
 function layoutPins() { const vis = e => !!e && e.offsetHeight > 0 && getComputedStyle(e).display !== "none", a = $("atkpin"), w = $("swapbar"), ah = vis(a) ? a.offsetHeight + 8 : 0, wh = vis(w) ? w.offsetHeight + 8 : 0;
-  if (w) w.style.bottom = `calc(var(--hud-h,0px) + ${8 + ah}px)`; document.documentElement.style.setProperty("--pin-h", (ah + wh) + "px"); }
+  if (w) w.style.bottom = `calc(var(--hud-h,0px) + var(--cb-h,0px) + ${8 + ah}px)`; document.documentElement.style.setProperty("--pin-h", (ah + wh) + "px"); }
 function atkSheetRefresh() { try { drawAtkPin(); drawAtkSheet(); layoutPins(); } catch (e) { console.warn("attack sheet", e); } }
 document.addEventListener("click", e => {
   const t = e.target.closest && e.target.closest("[data-asopen],[data-asclose],[data-asrow],[data-astarget],[data-asgo]"); if (!t) return;
@@ -1984,6 +2012,78 @@ addEventListener("table-new-game", () => {
 <script>
 // a phone keyboard must not cover the field being typed in: bring it to the middle of what is left
 document.addEventListener("focusin", e => { const t = e.target; if (t && t.matches && t.matches("input:not([type=checkbox]):not([type=radio]),textarea")) setTimeout(() => { try { t.scrollIntoView({ block: "center", behavior: "smooth" }); } catch {} }, 350); });
+</script>
+<script>
+// the phone's Log / Chat dock (see the CSS note): the public log and table talk come from /api/history (the same stream the /log page reads);
+// a message goes out as the page's own seat through /api/chat (the seat key rides on every fetch: assets/seat.js), exactly as history.js sends it.
+(() => {
+  const bar = document.getElementById("cbar"), sheet = document.getElementById("cbsheet"), list = document.getElementById("cblist");
+  if (!bar || !sheet) return;
+  const E = t => String(t ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const rows = []; let next = 0, tab = "", unread = 0, primed = false, judgeHot = false;
+  const isJudge = n => /^claude/i.test(String(n || ""));
+  const describe = e => {
+    const t = e.type;
+    if (t === "chat") return { chat: true, by: e.by, html: `${e.talk ? "🗨" : "💬"} <b>${E(e.by)}</b>: ${e.talk ? "<i>" + E(e.text) + "</i>" : E(e.text)}` };
+    if (t === "say" && e.action !== "filler") return { by: e.speaker, html: `<b>${E(e.speaker)}</b>: ${E(e.text)}` };
+    if (t === "life") return { html: `❤ <b>${E(e.player)}</b> ${e.delta > 0 ? "+" : ""}${E(e.delta)} → <b>${E(e.life)}</b>` };
+    if (t === "phase" && (e.index === 0 || e.back)) return { html: e.back ? `◂ back to <b>${E(e.player)}</b> · ${E(e.step)}` : `── <b>${E(e.player)}</b>'s turn ──` };
+    if (t === "declare" && e.kind === "attack") return { html: `⚔ <b>${E(e.by)}</b> attacks: ` + (e.attacks || []).map(a => `${E(a.attacker)} → ${E(a.target)}`).join(", ") };
+    if (t === "captain") return { html: `⚓ <i>${E(e.captain)}</i>: ${E(e.text)}` };
+    if (t === "new-game") return { html: "── new game ──" };
+    return null;
+  };
+  const rowHtml = r => `<div class="cb-row${r.chat && isJudge(r.by) ? " judge" : ""}${r.chat && r.by === me() ? " mine" : ""}"><span class="t">${E(r.clock)}</span>${r.html}</div>`;
+  function paint() {
+    const el = document.getElementById("cbtitle"); if (!tab) return;
+    el.textContent = tab === "chat" ? "💬 Table chat" : "📜 What happened";
+    document.getElementById("cbsendwrap").style.display = tab === "chat" ? "" : "none";
+    const shown = rows.filter(r => tab === "chat" ? r.chat : true), stick = list.scrollHeight - list.scrollTop - list.clientHeight < 60 || !list.dataset.n;
+    list.innerHTML = shown.length ? shown.map(rowHtml).join("") : `<div style="opacity:.6;padding:8px 0">${tab === "chat" ? "No table talk yet." : "Nothing yet."}</div>`;
+    list.dataset.n = String(shown.length);
+    if (stick) list.scrollTop = list.scrollHeight;
+  }
+  function badge() {
+    const b = document.getElementById("cbbadge"), btn = bar.querySelector('[data-cb="chat"]');
+    b.textContent = unread > 9 ? "9+" : String(unread); b.classList.toggle("on", unread > 0); btn.classList.toggle("hot", unread > 0 && judgeHot);
+    btn.setAttribute("aria-label", unread ? `Chat, ${unread} unread` : "Chat");
+  }
+  function open(t) { tab = t; sheet.classList.add("on"); document.body.classList.add("as-open"); if (t === "chat") { unread = 0; judgeHot = false; badge(); } list.dataset.n = ""; paint(); if (t === "chat") setTimeout(() => document.getElementById("cbinput").focus(), 50); }
+  function close() { tab = ""; sheet.classList.remove("on"); document.body.classList.remove("as-open"); }
+  bar.addEventListener("click", ev => { const b = ev.target.closest("[data-cb]"); if (b) open(b.dataset.cb); });
+  sheet.addEventListener("click", ev => { if (ev.target === sheet || ev.target.closest("[data-cbclose]")) close(); });
+  document.getElementById("cbjudge").addEventListener("click", () => { const i = document.getElementById("cbinput"); if (!/^@judge\b/i.test(i.value)) i.value = "@judge " + i.value; i.focus(); try { i.setSelectionRange(i.value.length, i.value.length); } catch {} });
+  async function send() {
+    const i = document.getElementById("cbinput"), text = i.value.trim(), by = me(); if (!text) return;
+    if (!by) { i.placeholder = "pick your seat first"; return; }
+    i.value = "";
+    try { const r = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ by, text }) });
+      if (!r.ok) { i.value = text; const d = await r.json().catch(() => ({})); i.placeholder = d.error || "not sent"; } } catch { i.value = text; i.placeholder = "not sent: no connection"; }
+    poll();
+  }
+  document.getElementById("cbsend").addEventListener("click", send);
+  document.getElementById("cbinput").addEventListener("keydown", ev => { if (ev.key === "Enter") { ev.preventDefault(); send(); } });
+  let busy = false;
+  async function poll() {
+    if (busy) return; busy = true;
+    try {
+      const d = await (await fetch(`/api/history?from=${next}`, { cache: "no-store" })).json();
+      if (d.next < next) { rows.length = 0; unread = 0; }
+      let fresh = false;
+      for (const e of d.events || []) {
+        const r = describe(e); if (!r) continue;
+        rows.push({ ...r, clock: new Date((e.ts || 0) * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) }); fresh = true;
+        if (primed && r.chat && r.by !== me() && tab !== "chat") { unread++; if (isJudge(r.by)) judgeHot = true; }
+      }
+      next = d.next; primed = true; badge();
+      if (fresh && tab) paint();
+    } catch {} finally { busy = false; }
+  }
+  poll(); setInterval(poll, 2000);
+  if (window.visualViewport) { const vv = window.visualViewport, box = sheet.querySelector(".cb-box");   // the keyboard rides over the bottom: lift the sheet above it
+    const fit = () => { const kb = Math.max(0, innerHeight - vv.height - vv.offsetTop); sheet.style.paddingBottom = kb > 80 ? kb + "px" : ""; box.style.height = kb > 80 ? Math.min(vv.height - 20, innerHeight * 0.72) + "px" : ""; };
+    vv.addEventListener("resize", fit); vv.addEventListener("scroll", fit); }
+})();
 </script>
 </body>
 </html>
