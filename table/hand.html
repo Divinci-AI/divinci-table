@@ -164,6 +164,17 @@ button.big{min-height:52px;font-size:17px}
 #blstrip .blc small{display:block;opacity:.8;font-size:11px}
 #blstrip .blc.atk{background:#5a2416;color:#ffe4d9}#blstrip .blc.blk{background:#1d3f63;color:#dcebff;margin-left:14px}
 #blstrip .blnote{font-size:12px;color:#ffb38f;margin-left:14px}
+/* the battle line on a phone (2026-11-16): the mat's pairs, which blocker faces which attacker, as a short list at the top of the page while a
+   combat is on (from attackers declared until damage is dealt), for the attacking seat and the defending one. Wide screens keep the mat. */
+#blpin{display:none}
+@media (max-width:700px){
+  #blpin:not(:empty){display:block;margin:0 0 10px;padding:8px 10px;border-radius:12px;background:#10242d;box-shadow:inset 0 0 0 2px #ff6b4a88}
+  #blpin .bph{font:700 12px system-ui;letter-spacing:.08em;text-transform:uppercase;color:#ffcf8f;margin:2px 0 4px}
+  #blpin .bpr{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 6px;padding:6px 0;border-top:1px solid #ffffff12;font-size:15px;line-height:1.3;overflow-wrap:anywhere}
+  #blpin .bph+.bpr{border-top:0}
+  #blpin .bpa{color:#ffe4d9}#blpin .bpa small,#blpin .bpb small{opacity:.75;font-size:12px}
+  #blpin .bpb{color:#dcebff}#blpin .bpr.unb .bpb{color:#ff8a70;font-weight:700}#blpin .bpr.wait .bpb{color:#9fb0b0}
+}
 /* equip by drag or by tap (2026-11-13): creatures the Equipment may go onto light up; the one under the pointer lights up solid */
 .mc.eqdrop,#field .card.eqdrop{outline:3px dashed #6fd07a;outline-offset:2px;box-shadow:0 0 16px #6fd07a99;cursor:copy}
 .mc.eqover,#field .card.eqover{outline:4px solid #9ff0a8;box-shadow:0 0 22px #9ff0a8}
@@ -224,6 +235,7 @@ body.u-on .tbs [data-s="next"]{display:none}
   <h1>Your hand</h1>
   <div class="sub" id="who">Claim your seat (👤, top right) to see your cards. Only your device sees them.</div>
   <div id="alert"></div>
+  <div id="blpin" aria-live="polite"></div>
   <div id="heldbox"></div>
   <div id="playdrawpanel"></div>
   <div id="mullpanel"></div>
@@ -260,6 +272,7 @@ body.u-on .tbs [data-s="next"]{display:none}
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 let myTurnShown = null, S = null, PH = null, since = "latest", attackers = new Set(), lastAttack = [], alert = null;
+let atkTarget = "";   // who a desktop attack goes to: the #target select is drawn twice (the panel and its copy on the mat) and on every refresh
 const me = () => (window.TableSeat && TableSeat.name()) || "";
 const key = () => (window.TableSeat && TableSeat.body().key) || "";
 async function call(method, path, body) {
@@ -1015,6 +1028,20 @@ function drawBattleStrip() {
     return `<div class="bllane${a.unblocked ? " unb" : ""}" data-bl-lane="${a.id}"><div class="blc atk"><b>${esc(a.name)}</b>${p.pt ? " " + esc(p.pt) : ""}<small>${esc(who(a.seat) === "you" ? "you attack" : a.seat + " attacks")} ${esc(who(a.defender))}</small></div>` +
       (a.blockers.length ? a.blockers.map(b => `<div class="blc blk" data-bl-blocker="${b.id}">⛨ <b>${esc(b.name)}</b>${blPerm(b.seat, b.id).pt ? " " + esc(blPerm(b.seat, b.id).pt) : ""}<small>${esc(who(b.seat) === "you" ? "your blocker" : b.seat + "'s blocker")}</small></div>`).join("")
         : `<div class="blnote">${a.unblocked ? "unblocked" : a.blocked ? "its blocker has left" : "blocks are not in yet"}</div>`) + `</div>`; }).join("") + `</div>`;
+  drawBattlePin(bl);
+}
+// the same pairs for a phone, at the top of the page: "attacker → blocked by X" / "unblocked" / "blocks not in yet", grouped by who attacks
+function drawBattlePin(bl) {
+  const el = $("blpin"); if (!el) return;
+  if (!S || !bl.any) { el.innerHTML = ""; return; }
+  const me = S.seat, who = n => n === me ? "you" : n, pt = (seat, id) => { const v = blPerm(seat, id).pt; return v ? " " + esc(v) : ""; };
+  const seats = [...new Set(bl.attackers.map(a => a.seat))];
+  el.innerHTML = seats.map(seat => `<div class="bph">⚔ ${seat === me ? "Your attack" : esc(seat) + " attacks"}</div>` + bl.attackers.filter(a => a.seat === seat).map(a => {
+    const state = a.blockers.length ? "blocked" : a.unblocked ? "unblocked" : a.blocked ? "left" : "waiting";
+    const right = state === "blocked" ? "blocked by " + a.blockers.map(b => `<span data-bp-blk="${b.id}">⛨ <b>${esc(b.name)}</b>${pt(b.seat, b.id)}${b.seat === me ? " <small>(yours)</small>" : b.seat !== a.defender ? ` <small>(${esc(b.seat)}'s)</small>` : ""}</span>`).join(" and ")
+      : state === "unblocked" ? "unblocked" : state === "left" ? "its blocker has left" : "blocks are not in yet";
+    return `<div class="bpr${state === "unblocked" ? " unb" : state === "waiting" ? " wait" : ""}" data-bp-atk="${a.id}" data-bp-state="${state}"><span class="bpa"><b>${esc(a.name)}</b>${pt(a.seat, a.id)} <small>→ ${esc(who(a.defender))}</small></span><span class="bpb">${right}</span></div>`;
+  }).join("")).join("");
 }
 // identical lands share one pile: same name, same controller, same tapped state, nothing on them that makes a copy different
 let FANNED = new Set();
@@ -1351,7 +1378,7 @@ function draw() {
   const opps = Object.entries(S.life_table || {}).filter(([n, l]) => n !== S.seat && l > 0).map(([n]) => n);
   eqPaint(); drawBattleStrip();
   setTimeout(drawMat, 0);
-  $("atk").innerHTML = (attackers.size ? `<select id="target">${opps.map(o => `<option>${esc(o)}</option>`).join("")}</select>
+  $("atk").innerHTML = (attackers.size ? `<select id="target">${opps.map(o => `<option${o === atkTarget ? " selected" : ""}>${esc(o)}</option>`).join("")}</select>
       <button class="gold" id="attack" title="One declaration a turn: it is locked once sent (M19)">Confirm attack with ${attackers.size}</button>` : "") +
     (lastAttack.length && !(S && S.combat) ? `<button id="dmg">Finish combat damage</button>` : "");   // (v6c: the table deals it; its own prompt says when)
   atkSheetRefresh();
@@ -1766,9 +1793,11 @@ document.addEventListener("click", e => {
   if (d.asgo) return attackSheetGo();
 });
 document.addEventListener("change", e => { const el = e.target; if (el && el.dataset && el.dataset.aswho !== undefined) { asWho[+el.dataset.aswho] = el.value; asSig = ""; } });
+document.addEventListener("change", e => { const el = e.target; if (el && el.id === "target") { atkTarget = el.value; document.querySelectorAll("select#target").forEach(x => { x.value = atkTarget; }); } });
 document.addEventListener("keydown", e => { if ((e.key === " " || e.key === "Enter") && e.target.dataset && e.target.dataset.asrow !== undefined) { e.preventDefault(); e.target.click(); } });
 async function attackNow() {
-  const sel = $("target"), who = sel ? sel.value : Object.entries(S.life_table || {}).filter(([n, l]) => n !== S.seat && l > 0).map(([n]) => n)[0], ids = [...attackers];
+  const opps = Object.entries(S.life_table || {}).filter(([n, l]) => n !== S.seat && l > 0).map(([n]) => n);
+  const who = opps.includes(atkTarget) ? atkTarget : opps[0], ids = [...attackers];   // (never a select by id: there are two copies of it)
   if (!who || !ids.length) return;
   const r = await act("attack", { assign: Object.fromEntries(ids.map(i => ["#" + i, who])) });
   if (r) { lastAttack = ids.map(i => ["#" + i, who]); attackers.clear(); draw(); } return r;

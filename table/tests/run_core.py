@@ -73,6 +73,21 @@ def playwright_dir() -> str | None:
     return pw if pw and Path(pw).is_dir() else None
 
 
+def playwright_browser_missing(pw: str) -> str:
+    """"" when the Playwright at `pw` has its Chromium downloaded; else why not. A Playwright whose browsers were never installed (or were
+    cleaned away) makes every browser check fail at launch, which reads as eleven broken tests: they are not runnable here, so they skip."""
+    js = ("const {chromium}=require(process.argv[1]);const p=chromium.executablePath();"
+          "process.stdout.write(require('fs').existsSync(p)?'':'its Chromium is not downloaded ('+p+')')")
+    try:
+        r = subprocess.run(["node", "-e", js, pw], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"node could not load it ({type(e).__name__})"
+    if r.returncode != 0:
+        lines = r.stderr.strip().splitlines() or ["?"]
+        return "node could not load it: " + next((ln.strip() for ln in lines if "Error" in ln), lines[-1])[:160]
+    return r.stdout.strip()
+
+
 E2E_OWN_TABLE = "await freePort()"          # a browser check that starts its own table on a free port says so; only those run here
 
 
@@ -173,7 +188,12 @@ def main() -> int:
     run, skipped_here = [], []
     e2e = []
     if a.e2e:
-        if playwright_dir():
+        missing = playwright_browser_missing(playwright_dir()) if playwright_dir() else ""
+        if playwright_dir() and missing:
+            e2e = [(p, f"Playwright at $PW can't run: {missing} (npx playwright install chromium, or point PW at one that can)")
+                   for p, _ in e2e_candidates(a.filter)]
+            print(f"--e2e: the Playwright at $PW can't run a browser ({missing}): the browser checks are listed as not run here", flush=True)
+        elif playwright_dir():
             e2e = list(e2e_candidates(a.filter))
             print(f"--e2e: {sum(1 for _, why in e2e if why is None)} browser checks that start their own table, with Playwright at $PW", flush=True)
         else:

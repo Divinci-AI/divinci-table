@@ -413,6 +413,8 @@ RIDER = re.compile(r"(?:If that creature would die this turn, exile it instead"
                    r"|Then that creature gains [a-z ]+? until end of turn if creatures you control have total power \d+ or greater"
                    r"|Untap it"
                    r"|Its controller creates (?:a|two|three) \d+/\d+ [\w ]+? creature tokens?"
+                   # 70,000 Light-Years from Home: the TARGET's controller, not the caster, may fetch a basic (VirtualPlayer.offer_basic_to_hand)
+                   r"|Its controller may search their library for a basic land card, reveal it, put it into their hand, then shuffle"
                    r"|If it's a creature, put a \+1/\+1 counter on it"
                    r"|Then put a \+1/\+1 counter on each creature you control with a counter on it"
                    r"|Until end of turn, it gets \+\d+/\+\d+ and becomes an? [A-Z][a-z]+)\.?$", re.I)
@@ -1511,6 +1513,9 @@ class VirtualPlayer:
             if m:                                           # (it may be gone by now: its controller is still its controller)
                 said += [f"{owner.name}: " + x.replace("I create", "creates") for x in owner.token_phrase(num(m.group(1)), m.group(2), m.group(3), re.search(r"\d+/\d+ ([\w ]+?) creature", r, re.I).group(1))]
                 continue
+            if low == "its controller may search their library for a basic land card, reveal it, put it into their hand, then shuffle":
+                said += owner.offer_basic_to_hand(who)      # (the target is gone by now, exiled: its controller is still the one who chooses)
+                continue
             if low == "then put a +1/+1 counter on each creature you control with a counter on it":
                 hits = [q for q in self.creatures() if q.counters > 0]
                 for q in hits:
@@ -2353,6 +2358,32 @@ class VirtualPlayer:
         pend.append({"id": self.__dict__["choice_seq"], "kind": "option", "source": name, "source_id": src.id if src is not None else None,
                      "text": re.sub(r"\s+", " ", text)[:300], "slot": slots[0], "slots": slots, "picked": [], "role": None, "options": options, "then": then or {}})
         return [f"{self.shown(src) if src is not None else name}: {label}: I'm choosing."]
+
+    def offer_basic_to_hand(self, source: str) -> list[str]:
+        """"Its controller may search their library for a basic land card, reveal it, put it into their hand, then shuffle" (70,000 Light-Years
+        from Home): THIS seat is that controller, whoever cast the spell. A driven seat (a person's hand page, or the bot that pilots it) is
+        asked through the same library question a "you may search your library" tutor parks: it names a basic or skips (a skip searches
+        nothing, so nothing is shuffled). An engine seat takes a basic of the colour its mana makes least of, else the first basic it has.
+        2026-11-16: the sentence had no runner at all, so it went to the CASTER's to-do and the target's controller was never offered it."""
+        if probing():
+            return [f"{self.name} may search for a basic land card."]
+        if self.__dict__.get("asks"):
+            keep = self.__dict__.get("spell_name")
+            self.__dict__["spell_name"] = source             # the question names the spell, not "That"
+            try:
+                self.ask_choice(None, "You may search your library for a basic land card, reveal it, put it into your hand, then shuffle")
+            finally:
+                self.__dict__["spell_name"] = keep
+            return [f"{self.name} may search their library for a basic land card ({self.name} is choosing)."]
+        basics = [c for c in self.library if "Basic" in (c.get("supertypes") or []) and "Land" in (c.get("types") or [])]
+        if not basics:
+            return [f"{self.name} has no basic land card to search for, and doesn't search."]
+        want = {"W": "Plains", "U": "Island", "B": "Swamp", "R": "Mountain", "G": "Forest"}.get(self.missing_color())
+        c = next((x for x in basics if want in (x.get("subtypes") or [])), basics[0])
+        self.library.remove(c)
+        self.hand.append(c)
+        self.rng.shuffle(self.library)
+        return [f"{self.name} searches their library, reveals {c['name']}, puts it into their hand, and shuffles."]
 
     def tuck_own(self, perm_id: int, where: str) -> list[str]:
         """Guidance Failure: this seat's own permanent goes on the top or the bottom of its library, as it chose."""

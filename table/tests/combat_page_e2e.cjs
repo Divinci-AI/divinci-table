@@ -66,12 +66,32 @@ json.dump({'name':'t','commander':None,'startingLife':20,'mainBoard':[{**C[n],'c
     const reload = async p => { await p.evaluate(() => window.load && window.load()).catch(() => {}); await sleep(900); };
 
     console.log("M19: the attacker's page: tick, then ONE confirmed declaration");
+    // (a) a desktop-wide page: the shortcut ticks every ready creature and the button reads "Confirm attack with N"; nothing is sent from it
+    {
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 }, userAgent: "e2e-" + A + "-desk" });
+      const pd = await ctx.newPage();
+      await pd.goto(`${BASE}/hand?player=${A}#key=${encodeURIComponent(K[A])}`); await pd.waitForSelector("#stepbar", { timeout: 15000 }); await sleep(1500);
+      await pd.click("#attackgo"); await sleep(400);
+      const lab = await pd.locator("#atk #attack").textContent().catch(() => "");
+      check(/Confirm attack with 3/.test(lab), "desktop: after the Attack shortcut ticks every ready creature, the button reads Confirm attack with 3", lab);
+      await pd.locator(`input[data-atk="${sehlat}"]`).uncheck().catch(async () => { await pd.evaluate(id => { const el = document.querySelector(`[data-atk="${id}"]`); if (el) el.click(); }, sehlat); }); await sleep(300);
+      check(/Confirm attack with 2/.test(await pd.locator("#atk #attack").textContent().catch(() => "")), "desktop: …a creature can be taken out before it is sent: Confirm attack with 2", await pd.locator("#atk #attack").textContent().catch(() => ""));
+      check((await ph()).combat == null || !((await ph()).combat.attacks || []).length, "desktop: ticking sends nothing (one declaration, on Confirm)", (await ph()).combat);
+      await ctx.close();
+    }
+    // (b) the phone (H2): the Attack shortcut opens a sheet with nothing ticked; tap rows to choose, one Confirm sends the declaration
     await pa.click("#attackgo"); await sleep(400);
-    const lab = await pa.locator("#attack").textContent().catch(() => "");
-    check(/Confirm attack with 3/.test(lab), "after the Attack shortcut ticks every ready creature, the button reads Confirm attack with 3", lab);
-    await pa.locator(`input[data-atk="${sehlat}"]`).uncheck().catch(async () => { await pa.evaluate(id => { const el = document.querySelector(`[data-atk="${id}"]`); if (el) el.click(); }, sehlat); }); await sleep(300);
-    check(/Confirm attack with 2/.test(await pa.locator("#attack").textContent().catch(() => "")), "…a creature can be taken out before it is sent: Confirm attack with 2", await pa.locator("#attack").textContent().catch(() => ""));
-    await pa.click("#attack"); await sleep(1200);
+    const go = () => pa.locator("[data-asgo]");
+    check(await pa.locator("#atksheet [data-asrow]").count() === 3 && /with 0/.test(await go().textContent()) && await go().isDisabled(),
+      "phone: the shortcut opens the attack sheet, every ready creature listed, none ticked, Confirm disabled", await go().textContent().catch(() => ""));
+    await pa.click(`[data-asrow="${sehlat}"]`); await sleep(300);
+    check(await go().isDisabled() && /can't attack alone/.test(await pa.locator("#aserr").textContent()),
+      "phone: Pet Sehlat ticked alone: Confirm stays disabled and the sheet says it can't attack alone", await pa.locator("#aserr").textContent().catch(() => ""));
+    await pa.click(`[data-asrow="${xs}"]`); await sleep(200); await pa.click(`[data-asrow="${ss}"]`); await sleep(300);
+    check(/Confirm: attack TestB with 3/.test(await go().textContent()), "phone: three ticked: Confirm: attack TestB with 3", await go().textContent().catch(() => ""));
+    await pa.click(`[data-asrow="${sehlat}"]`); await sleep(300);
+    check(/Confirm: attack TestB with 2/.test(await go().textContent()) && !(await go().isDisabled()), "phone: …a creature can be taken out before it is sent: Confirm: attack TestB with 2", await go().textContent().catch(() => ""));
+    await go().click(); await sleep(1200);
     let p = await ph();
     check(p.step === "declare attackers" && p.combat.attacks[0].stage === "blocks" && p.combat.attacks[0].attackers.length === 2 && await life(B) === 20,
       "the declaration is in: two attackers, the table waits for TestB's blocks", p.combat);
