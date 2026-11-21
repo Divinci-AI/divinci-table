@@ -132,13 +132,13 @@ class ReadyFlagTests(Base):
 
     def test_only_a_legal_size_deck_can_ready(self):
         dk = self.deck("Michael")
-        dk["basics"]["Plains"] = dk["basics"].get("Plains", 0) + 1                  # 41 cards
+        dk["basics"]["Plains"] = dk["basics"].get("Plains", 0) - 1                  # 39 cards: too few
         self.assertEqual(self.req("POST", "/api/deck", dk, token="Michael")[0], 200)
         code, d, _ = self.ready("Michael")
         self.assertEqual(code, 400)
-        self.assertIn("exactly 40", d["error"])
-        dk["basics"]["Plains"] -= 1
-        self.req("POST", "/api/deck", dk, token="Michael")
+        self.assertIn("at least 40", d["error"])
+        dk["basics"]["Plains"] += 7                                                 # 46 cards: allowed (40 is the minimum)
+        self.assertEqual(self.req("POST", "/api/deck", dk, token="Michael")[0], 200)
         self.assertEqual(self.ready("Michael")[0], 200)
         self.assertTrue(self.req("GET", "/api/state", token="Michael")[1]["deck"]["ready_flag"])
         self.assertTrue(self.req("GET", "/api/state", token="Sam")[1]["ready"][0]["ready"])     # Sam sees Michael's flag
@@ -214,7 +214,7 @@ class ReadyFlagTests(Base):
         self.req("GET", "/api/state", token="Michael")
         f = self.live / "draft-decks.json"
         data = json.loads(f.read_text())
-        data["decks"]["0"]["basics"]["Plains"] = data["decks"]["0"]["basics"].get("Plains", 0) + 3     # 43 cards, hand-edited
+        data["decks"]["0"]["basics"]["Plains"] = data["decks"]["0"]["basics"].get("Plains", 0) - 2     # 38 cards, hand-edited (40 is the minimum)
         data["decks"]["1"]["main"]["not-a-card-id"] = 1                                              # a card Sam never drafted
         data["ready"] = [0, 1, 2]
         f.write_text(json.dumps(data))

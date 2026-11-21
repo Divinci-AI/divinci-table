@@ -312,7 +312,7 @@ class Draft:
                 seat = int(s)
             except (TypeError, ValueError):
                 continue
-            if seat in kept and sum(self._count(seat, self.decks[seat])) == deckbuild.DECK_SIZE:
+            if seat in kept and sum(self._count(seat, self.decks[seat])) >= deckbuild.DECK_SIZE:
                 self.ready.add(seat)
         self._write_decks()
 
@@ -349,7 +349,7 @@ class Draft:
         sp, ln = self._count(seat, dk)
         total = sp + ln
         return {"main": dk["main"], "basics": dk["basics"], "spells": sp, "lands": ln, "total": total,
-                "ready": total == deckbuild.DECK_SIZE, "ready_flag": seat in self.ready}
+                "ready": total >= deckbuild.DECK_SIZE, "ready_flag": seat in self.ready}
 
     def set_deck(self, seat: int, body: dict) -> tuple[int, dict]:
         with self.lock:
@@ -382,7 +382,7 @@ class Draft:
             self._write_decks()
             v = self.deck_view(seat)
             if v["ready"] and not was:
-                self.banter.event("deck-ready", f"{NAMES[seat]}'s deck now has exactly 40 cards")
+                self.banter.event("deck-ready", f"{NAMES[seat]}'s deck now has at least 40 cards")
             return 200, v
 
     def reset_deck(self, seat: int) -> tuple[int, dict]:
@@ -405,8 +405,8 @@ class Draft:
             self._decks_init()
             if flag:
                 total = sum(self._count(seat, self.decks[seat]))
-                if total != deckbuild.DECK_SIZE:
-                    return 400, {"error": f"a deck needs exactly {deckbuild.DECK_SIZE} cards (yours has {total})"}
+                if total < deckbuild.DECK_SIZE:
+                    return 400, {"error": f"a deck needs at least {deckbuild.DECK_SIZE} cards (yours has {total})"}
                 self.ready.add(seat)
             else:
                 self.ready.discard(seat)
@@ -733,12 +733,12 @@ function typeRows(st){const tot=Math.max(1,st.total),mx=Math.max(1,...TYPES.map(
  return TYPES.filter(([k])=>(st.types[k]||0)||(st.ptypes[k]||0)).map(([k,col])=>{const n=st.types[k]||0,pp=st.ptypes[k]||0;
   return `<div class="tr"><span class="tn">${k}</span><span class="tb"><i style="width:${n/mx*100}%;background:${col}"></i>${k==="Land"?"":`<u style="left:${pp/mx*100}%"></u>`}</span><span class="tc">${n} <span class="m">${Math.round(n/tot*100)}%</span></span></div>`}).join("")}
 function drawEd(){if(!DK)return;const st=stats(),g=groups();const need=40-st.total;
- const ok=need===0,mx=Math.max(1,...st.curve);if(WASREADY===false&&ok)SFX.play("ready");WASREADY=ok;
+ const ok=need<=0,mx=Math.max(1,...st.curve);if(WASREADY===false&&ok)SFX.play("ready");WASREADY=ok;
  const order=c=>c.colors.length>1?"z":(c.colors[0]||"y");
  const byCmc=g.filter(x=>DK.main[x.c.id]).sort((a,b)=>(isLand(a.c)-isLand(b.c))||(a.c.cmc-b.c.cmc)||a.c.name.localeCompare(b.c.name));
  document.getElementById("ed").innerHTML=`<div id="edbar"><span class="tot ${ok?"ok":"bad"}">${st.total} / 40</span>
   <span class="m">${st.sp} spells · ${st.ln} lands${st.nonb?` (${st.nonb} non-basic)`:""}</span>
-  <span class="m">${ok?"ready ✓":need>0?"add "+need:"cut "+(-need)}</span><span class="m" id="sv">${saveMsg}</span>
+  <span class="m">${ok?(need<0?"ready ✓ ("+(-need)+" over 40)":"ready ✓"):"add "+need}</span><span class="m" id="sv">${saveMsg}</span>
   <span style="flex:1"></span><button class="sm" data-act="fill">Fill lands to 40</button><button class="sm" data-act="suggest">Reset to suggested</button><button class="sm" data-act="copy">Copy list</button></div>
   <div class="vis"><div class="vc">  <div class="m" style="margin-top:8px">${Object.entries(st.pip).filter(([k,n])=>n>0).map(([k,n])=>`<span style="margin-right:10px"><i class="d d-${k}"></i> ${n}`+"</span>").join("")} <span>mana curve</span></div>
   <div class="curve">${st.curve.map((n,i)=>`<div><i style="height:${Math.round(n/mx*44)}px"></i>${n||""}<br>${i===7?"7+":i}</div>`).join("")}</div></div>
@@ -765,25 +765,28 @@ document.addEventListener("click",async e=>{const b=e.target.closest&&e.target.c
  window.scrollTo(0,sc)});
 
 // ---- "I'm ready" and the match handoff: my own link arrives from /api/match (never anyone else's) once the host publishes it
-let RDY=[],MY_READY=false,MATCH={status:"waiting",link:null,note:""},AUTOM=false,RMSG="",LASTR="",MBUSY=false;try{AUTOM=localStorage.getItem("automatch")==="1"}catch(e){}
+let RDY=[],MY_READY=false,MATCH={status:"waiting",link:null,note:""},AUTOM=false,RMSG="",LASTR="",MBUSY=false,CONF=false;try{AUTOM=localStorage.getItem("automatch")==="1"}catch(e){}
 const lastOpened=()=>{try{return localStorage.getItem("matchopened")||""}catch(e){return ""}};
 function openMatch(){const l=MATCH.link;if(!l||!/^https?:\/\//i.test(l))return;const w=window.open(l,"_blank");if(w){try{w.opener=null}catch(e){}}else{RMSG="Your browser blocked the pop-up: press Join the match.";LASTR="";drawRdy()}}
-function drawRdy(){if(!DONE)return;const st=DK?stats():null,tot=st?st.total:0,legal=tot===40;
+function drawRdy(){if(!DONE)return;const st=DK?stats():null,tot=st?st.total:0,legal=tot>=40;
  const strip="Ready: "+RDY.map(p=>p.ready?`<span class="ok">${esc(p.name)} ✓</span>`:`<span class="bld">${esc(p.name)} … (building)</span>`).join(", ")+(MATCH.status==="ready"?"":` <span class="m">· Match starting when everyone is ready…</span>`);
  let h;
  if(MATCH.status==="ready"&&MATCH.link)h=`<span id="rdymsg">${esc(MATCH.note||"Your match is ready.")}</span><label class="m"><input type="checkbox" id="rdyauto" ${AUTOM?"checked":""}> open automatically</label><button id="rdyb" class="join" data-rdy="join">Join the match</button>${MATCH.score?`<span class="m" id="rdyscore">Match: <b>${esc(MATCH.score)}</b></span>`:""}`;
+ else if(CONF&&!MY_READY)h=`<span id="rdymsg">Ready with ${tot} cards? Editing your deck afterwards cancels ready.</span><button id="rdyb" data-rdy="ready-yes">Yes, I'm ready</button><button class="sm" data-rdy="ready-no">Not yet</button>`;
  else if(MY_READY)h=`<span id="rdymsg">${MATCH.status==="starting"?"Everyone is ready. Match starting…":"Ready ✓ — waiting for others"} <span class="m">(editing your deck cancels ready)</span></span><button class="sm" data-rdy="unready">Unready</button>`;
- else h=`<span id="rdymsg">${RMSG||(legal?"Your deck has 40 cards.":tot>40?"Cut "+(tot-40)+" more to be ready.":"Add "+(40-tot)+" more to be ready.")}</span><button id="rdyb" data-rdy="ready" ${legal?"":"disabled"}>I'm ready</button>`;
+ else h=`<span id="rdymsg">${RMSG||(legal?(tot===40?"Your deck has 40 cards.":"Your deck has "+tot+" cards (40 is the minimum).") :"Add "+(40-tot)+" more to be ready.")}</span><button id="rdyb" data-rdy="ready">I'm ready</button>`;
  const sig=strip+"|"+h;if(sig===LASTR)return;LASTR=sig;document.getElementById("rdys").innerHTML=strip;document.getElementById("rdyc").innerHTML=h;
  document.title=MATCH.status==="ready"?"▶ Match ready: Star Trek draft":"Star Trek draft"}
 async function matchPoll(){if(MBUSY)return;MBUSY=true;try{const m=await (await fetch("/api/match?k="+K,{cache:"no-store"})).json();
  if(m&&m.status){const was=MATCH.link;MATCH=m;if(m.link&&m.link!==was){SFX.play("fanfare");if(AUTOM&&lastOpened()!==m.link){try{localStorage.setItem("matchopened",m.link)}catch(e){}openMatch()}}drawRdy()}}catch(e){}MBUSY=false}
 document.getElementById("rdyc").addEventListener("click",async e=>{const b=e.target.closest&&e.target.closest("[data-rdy]");if(!b)return;const a=b.dataset.rdy;
  if(a==="join"){openMatch();return}
+ if(a==="ready-no"){CONF=false;LASTR="";drawRdy();return}
+ if(a==="ready"){const st0=DK?stats():null,t0=st0?st0.total:0;if(t0<40){SFX.play("error");RMSG="Add "+(40-t0)+" more cards first (40 is the minimum).";LASTR="";drawRdy();return}CONF=true;RMSG="";LASTR="";drawRdy();return}
  b.disabled=true;if(dirty){clearTimeout(saveT);await saveDeck()}
- try{const r=await fetch("/api/ready?k="+K,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({ready:a==="ready"})});const d=await r.json();
-  if(d.error){SFX.play("error");RMSG=d.error}else{RMSG="";SFX.play(a==="ready"?"select":"switch");MY_READY=!!d.ready}}catch(x){RMSG="Could not reach the server: try again."}
- LASTR="";drawRdy();tick()});
+ try{const r=await fetch("/api/ready?k="+K,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({ready:a==="ready-yes"})});const d=await r.json();
+  if(d.error){SFX.play("error");RMSG=d.error}else{RMSG="";SFX.play(a==="ready-yes"?"select":"switch");MY_READY=!!d.ready}}catch(x){RMSG="Could not reach the server: try again."}
+ CONF=false;LASTR="";drawRdy();tick()});
 document.getElementById("rdyc").addEventListener("change",e=>{if(e.target.id==="rdyauto"){AUTOM=e.target.checked;try{localStorage.setItem("automatch",AUTOM?"1":"0")}catch(x){}}});
 
 // ---- sound effects: all synthesised here (WebAudio), no audio files; mute is remembered on this device
