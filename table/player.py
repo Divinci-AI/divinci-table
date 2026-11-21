@@ -482,6 +482,25 @@ def effect_known(sentence: str, name: str = "Something", aimed: bool = True) -> 
         _PROBE.depth -= 1
 
 
+# The aimed effects whose target must still be the kind of permanent the card names when it resolves (and when it is aimed: server.aim_refusal
+# asks type_refusal too). "Destroy target creature" on a Spacecraft below its station threshold is not a creature spell's target.
+TYPE_CHECKED = frozenset({"destroy", "damage", "damage-x", "damage-types", "exile", "pump", "shrink-etb", "stun", "tap", "fight", "counter", "grant", "no-block",
+                          "unblockable", "exile-with"})
+
+
+def type_refusal(p, kinds) -> str | None:
+    """Why permanent p isn't one of `kinds` right now, or None. Its CURRENT types (Perm.types: a Spacecraft is an artifact creature only at its
+    station threshold); a face-down card is a 2/2 creature and nothing else; "Spacecraft" in kinds ("target creature or Spacecraft") is the subtype."""
+    kinds = list(kinds or [])
+    if not kinds:
+        return None
+    if p.face_down:
+        return None if "Creature" in kinds else "is a face-down creature"
+    if any(p.is_(k) or (k == "Spacecraft" and "Spacecraft" in (p.card.get("subtypes") or [])) for k in kinds):
+        return None
+    return "isn't " + " or ".join(("an " if k[0] in "AEIOU" else "a ") + k.lower() for k in kinds) + (" (a Spacecraft is a creature only once it is stationed)" if "Spacecraft" in (p.card.get("subtypes") or []) else "")
+
+
 def card_slots(card: dict, mode_text: str | None = None) -> list[dict]:
     """What the player must aim this at, read from the card's words: [{side, kinds, optional, label, player_ok, power_min, not_kinds, attacking}].
     Empty when nothing is aimed, or when the table can't carry the aimed part out: then there is nothing to ask for."""
@@ -2197,6 +2216,9 @@ class VirtualPlayer:
         name = owner.shown(p)
         if p not in owner.battlefield:
             return [f"{name} has already gone: nothing happens."]
+        why = type_refusal(p, shape[3]) if kind in TYPE_CHECKED else None
+        if why:                                            # retro 2026-11-16: He's Dead, Jim destroyed an un-stationed Class-F Shuttlecraft. A target is
+            return [f"{name} {why}: it isn't a legal target, so nothing happens."]   # checked by what it is NOW (a Spacecraft is a creature only once stationed)
         if kind == "damage":
             return owner.deal_damage(p, int(m.group(1)), source=who)
         if kind == "damage-x":

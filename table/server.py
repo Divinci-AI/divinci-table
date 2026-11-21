@@ -455,9 +455,9 @@ def zone_candidates(seat_name: str, slot: dict) -> list[dict]:
 def aim_refusal(seat_name: str, slot: dict, owner, p) -> str | None:
     """Why this permanent can't be aimed at by that slot, or None. A face-down creature is a creature; a hexproof one only its controller's."""
     kinds = slot.get("kinds") or ["Creature"]
-    is_ship = "Spacecraft" in (p.card.get("subtypes") or [])
-    fits = any((k == "Creature") if p.face_down else (p.is_(k) or (k == "Spacecraft" and is_ship)) for k in kinds)   # face down it is a creature and nothing else: never the card's real type
-    if not fits:
+    # what it is NOW (player.type_refusal, the same check the engine makes again when the effect resolves): face down it is a creature and nothing
+    # else, never the card's real type; a Spacecraft is a creature only at its station threshold (retro 2026-11-16: He's Dead, Jim on a Class-F)
+    if __import__("player").type_refusal(p, kinds):
         return f"{owner.shown(p)} isn't {' or '.join(kinds).lower()}"
     if any(((k == "Creature") if p.face_down else p.is_(k)) for k in slot.get("not_kinds") or []):
         return f"{owner.shown(p)} is {slot['not_kinds'][0].lower()}: that can't be aimed at it"
@@ -5601,7 +5601,7 @@ def _table_rules(text: str, r: dict, cards: list[str], who: str | None = None) -
                 if BRAIN_EXTERNAL:
                     tp = next((x for x in VP.battlefield if x.name == target), None)
                     emit("attention", kind="removal", text=text, addressee=ai, spell=c, effect=eff, target=target,
-                         illegal=cant_be_targeted(tp, eff) if tp else None)
+                         illegal=cant_be_targeted(tp, eff, c) if tp else None)
                     return {"reply": None, "source": "brain", "awaiting": "brain", **notes}
                 said += apply_removal(c, eff, target)
             elif eff in ("wipe", "exile-all", "bounce-all", "damage-all"):
@@ -5660,9 +5660,21 @@ def forget_dead(block_result: dict):
                     break
 
 
-def cant_be_targeted(p, eff: str) -> str | None:
+def cant_be_targeted(p, eff: str, spell: str | None = None) -> str | None:
     import tablefacts
-    return tablefacts.cant_be_targeted(p.card, p.tapped, eff)
+    return removal_type_refusal(spell, p) or tablefacts.cant_be_targeted(p.card, p.tapped, eff)
+
+
+def removal_type_refusal(spell: str | None, p) -> str | None:
+    """A removal spell aimed at this seat by name (spoken, or the 'removal' attention): is p the KIND of permanent the spell's text targets, right
+    now? "Destroy target creature" can't take a Spacecraft below its station threshold (retro 2026-11-16, He's Dead, Jim on a Class-F Shuttlecraft).
+    None when it may (or when the table can't read what the spell aims at)."""
+    import oracle
+    import player as _pl
+    text = ((oracle.card(spell) or {}).get("text") or "") if spell and spell != "(spoken)" else ""
+    slots = [s_ for s_ in _pl.card_slots({"name": spell or "", "types": ["Instant"], "text": text}) if not s_.get("zone") and not s_.get("players_only")] if text else []
+    why = _pl.type_refusal(p, slots[0]["kinds"]) if slots and slots[0].get("kinds") else None
+    return f"{p.name} {why}: {spell} can't target it." if why else None
 
 
 def apply_removal(spell: str, eff: str, target: str | None) -> list[str]:
@@ -5689,7 +5701,7 @@ def apply_removal(spell: str, eff: str, target: str | None) -> list[str]:
         p = next((x for x in VP.battlefield if x.name == target), None)
         if p is None:
             return [f"{target} isn't on my battlefield."]
-        illegal = cant_be_targeted(p, eff)
+        illegal = cant_be_targeted(p, eff, spell)
         if illegal:
             return [illegal]
         if eff == "damage":
@@ -8032,6 +8044,10 @@ class H(BaseHTTPRequestHandler):
                             raise IllegalAction(f"{spell}: the table can't tell which of your permanents it hits: do it by hand")
                     else:
                         victims = [VP.perm(tgt)]
+                        why_ = removal_type_refusal(spell, victims[0])
+                        if why_:                            # what it is NOW: a removal for creatures can't take a Spacecraft that isn't stationed
+                            REMOVAL_APPLIED.add(ev["id"])
+                            raise IllegalAction(why_ + f" Nothing of yours is moved (event {ev['id']} is now closed).")
                     said = [f"{spell or 'The removal'}: " + ("; ".join(VP.move(f"#{p.id}", zone, destroy=zone == "graveyard")[0] for p in sorted(victims, key=lambda q: bool(__import__("player").MCCOY_RX.search(q.card.get("text") or ""))) if p in VP.battlefield) or "nothing of mine is hit") + "."]
                     REMOVAL_APPLIED.add(ev["id"])
                 elif action == "effect" and str(b.get("kind", "")).lower() == "opponent-mill":

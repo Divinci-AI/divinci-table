@@ -1,5 +1,7 @@
-"""Game retro 2026-11-16/17 (the Star Trek set), two rules the table got wrong, each found live:
+"""Game retro 2026-11-16/17 (the Star Trek set), three rules the table got wrong, each found live:
 
+  T  He's Dead, Jim destroyed a Class-F Shuttlecraft below its station threshold (not a creature). A creature-targeting effect checks what the
+     permanent is NOW, when it is aimed and again when it resolves; the spoken/attention removal routes check it too.
   P  Astute Terraformer showed 4/4: its activated "{6}: This creature gets +2/+2 until end of turn" was read as a static bonus.
   K  kicked Eject the Warp Core could be aimed at the creature its kicker sacrificed (it fizzled). The cast is refused, nothing paid.
 
@@ -69,6 +71,27 @@ def onto(v, name, **kw):
 # ── S: a Saga entering by any route ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 # ── X: exile from hand, and chapter IV ───────────────────────────────────────────────────────────────────────────────────────────────────────
 # ── T: a creature-targeting effect needs a creature NOW ─────────────────────────────────────────────────────────────────────────────────────
+def target_types():
+    a, b = seat(M, 60), seat(S, 61)
+    sh = onto(b, SHUTTLE)
+    check(player.type_refusal(sh, ["Creature"]) is not None, "an un-stationed Class-F Shuttlecraft isn't a creature", sh.types)
+    jim = card(JIM)
+    a.hand.append(jim)
+    for _ in range(4):
+        onto(a, "Swamp")
+    said = a.cast("x", jim, [], False, lambda *x: None, aim=[{"perm": sh, "owner": b}])
+    check(sh in b.battlefield and "isn't a legal target" in said, "He's Dead, Jim aimed at it anyway: it isn't destroyed when the spell resolves", said)
+    sh.charge = 6
+    check(player.type_refusal(sh, ["Creature"]) is None, "…stationed (6 charge): an artifact creature, a legal target", sh.types)
+    jim = card(JIM)
+    a.hand.append(jim)
+    a.cast("x", jim, [], False, lambda *x: None, aim=[{"perm": sh, "owner": b}])
+    check(sh not in b.battlefield, "…and then it is destroyed", [p.name for p in b.battlefield])
+    face_down = onto(b, "Horta", face_down=True)
+    check(player.type_refusal(face_down, ["Creature"]) is None and player.type_refusal(face_down, ["Artifact"]) is not None,
+          "a face-down card is a creature and nothing else")
+
+
 # ── P: Astute Terraformer ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 def terraformer():
     a = seat(M, 70)
@@ -107,9 +130,50 @@ def kicker():
 
 
 # ── a real table ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+def table():
+    t = R.Table()
+    t.start()                                          # Michael's main 1
+    try:
+        sid = t.onto(C, SHUTTLE)                        # T: what Michael's He's Dead, Jim may aim at
+        t.lands(M, 4, "Swamp")
+        t.hand(M, JIM)
+        hand = next(h for h in t.state(M).get("hand", []) if h["name"] == JIM)
+        refs = [o.get("ref") for o in (hand.get("slots") or [{}])[0].get("options") or []]
+        check(f"#{sid}" not in refs, "the hand page's target list for He's Dead, Jim does not offer the un-stationed Class-F", refs)
+        c, d = t.act(M, "cast", name=JIM, targets=[{"at": C, "ref": f"#{sid}"}])
+        check(c == 400 and "isn't creature" in str(d.get("error")) and t.perm(C, SHUTTLE) is not None, "…and a cast aimed at it is refused, nothing paid", (c, d))
+        t.call("POST", "/api/brain/manual", {"seat": C, "op": "counter", "ref": f"#{sid}", "kind": "charge", "n": 6})
+        hand = next(h for h in t.state(M).get("hand", []) if h["name"] == JIM)
+        refs = [o.get("ref") for o in (hand.get("slots") or [{}])[0].get("options") or []]
+        check(f"#{sid}" in refs, "…stationed to 6, it is offered (it is an artifact creature now)", refs)
+    finally:
+        t.stop()
 
-SECTIONS = [("P Astute Terraformer", terraformer),
-            ("K kicker sacrifice is not the target", kicker)]
+
+def table_spoken():
+    """The spoken route: a person at the table SAYS the removal, and the seat it names applies it to its own board ('apply-removal')."""
+    t = R.Table(human=True, extra=["--human-pass-secs", "0.2"])
+    t.start()
+    try:
+        sid = t.onto(C, SHUTTLE)
+        t.keys[S] = t.call("POST", "/api/seat/claim", {"name": S}, key="dev-" + S)[1].get("key", "")
+        ev1 = len(t.events(0))
+        t.call("POST", "/api/chat", {"by": S, "text": "I cast He's Dead, Jim on Claude's Class-F Shuttlecraft"}, key=t.keys[S])
+        rem = [e for e in t.events(ev1) if e.get("type") == "attention" and e.get("kind") == "removal" and e.get("addressee") == C]
+        check(rem and "can't target it" in str(rem[-1].get("illegal")), "Sam says it aloud: Claude's removal notice says He's Dead, Jim can't target the Class-F",
+              rem[-1:] or t.events(ev1)[-3:])
+        c, d = t.act(C, "effect", kind="apply-removal")
+        check(c == 400 and "can't target it" in str(d.get("error")) and t.perm(C, SHUTTLE) is not None and t.perm(C, SHUTTLE)["id"] == sid,
+              "…and Claude applying it is refused: the Shuttlecraft stays", (c, d))
+    finally:
+        t.stop()
+
+
+SECTIONS = [("T creature targets by current type", target_types),
+            ("P Astute Terraformer", terraformer),
+            ("K kicker sacrifice is not the target", kicker),
+            ("table: through the seats' own keys", table),
+            ("table: a person says the removal aloud", table_spoken)]
 
 if __name__ == "__main__":
     only = os.environ.get("R1117_ONLY")
