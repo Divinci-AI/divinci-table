@@ -1,5 +1,9 @@
-"""Game retro 2026-11-16/17 (the Star Trek set), five rules the table got wrong, each found live:
+"""Game retro 2026-11-16/17 (the Star Trek set), six rules the table got wrong, each found live:
 
+  D  discover N had no runner (U.S.S. Discovery, at Black Alert: "Whenever U.S.S. Discovery enters or attacks, discover 5"; Data, Exploring Humanity's
+     "Whenever you draw your second card each turn, discover 4"). Now: exile from the top until a nonland card with mana value N or less, every
+     exiled card named; the hit is cast without paying its mana cost or put into the hand (a driven seat is asked; an engine seat casts it unless
+     it is a spell that needs a target or a mode); the rest go to the bottom in a random order.
   S  a Saga put onto the battlefield (a host `put`, the discover free cast, a blink, a return) entered with lore 0 and no chapter I.
   X  "exile a card from your hand" (All Good Things... I–III) took the card out of the hand and put it nowhere. Now it is in its owner's exile,
      named, and remembered as exiled with the Saga, so chapter IV ("If all cards exiled with this Saga share a card type, you gain 10 life") runs.
@@ -71,6 +75,102 @@ def onto(v, name, **kw):
 
 
 # ── D: discover ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+def discover_engine():
+    a = seat(C, 1)                                      # an engine seat: nobody drives it
+    stack(a, "Forest", "Island", "Mugato", "Plains", "Horta")     # Mugato: {3}{G}{G}, mana value 5: exactly N
+    a.hand.append(card(DISC))
+    said = " ".join(a.put(DISC))
+    check("discover 5: I exile Forest, Island, Mugato from the top of my library" in said,
+          "Discovery enters (a host put): discover 5 exiles from the top until a nonland card with mana value 5 or less, naming each", said)
+    check(perm(a, "Mugato") is not None and "Mugato without paying its mana cost" in said, "…an engine seat casts the hit, without paying for it", said)
+    check(names(a.library)[:2] in (["Forest", "Island"], ["Island", "Forest"]) and names(a.library)[2:] == ["Horta", "Plains"],
+          "…the two lands go to the BOTTOM (the untouched cards stay on top)", names(a.library))
+    check(not a.exile_zone() and not a.hand, "…and nothing is left in exile or the hand", (names(a.exile_zone()), names(a.hand)))
+
+    a = seat(C, 2)
+    stack(a, "Forest", JIM, "Plains")                   # a spell that needs a target: an engine seat keeps it for later
+    a.hand.append(card(DISC))
+    said = " ".join(a.put(DISC))
+    check(names(a.hand) == [JIM] and "I put He's Dead, Jim into my hand" in said and not a.exile_zone(),
+          "…a removal spell it would have to aim blind goes into its hand instead", (said, names(a.hand)))
+
+    a = seat(C, 3)
+    stack(a, "Forest", "Island", "Plains")              # nothing to find: everything to the bottom
+    a.hand.append(card(DISC))
+    said = " ".join(a.put(DISC))
+    check("No nonland card with mana value 5 or less" in said and len(a.library) == 3 and not a.exile_zone(),
+          "no hit: every exiled card goes back (bottom), nothing is cast", (said, names(a.library)))
+
+    rng_rest = []                                       # "in a random order": two seeds, two orders
+    for seed in range(4, 12):
+        a = seat(C, seed)
+        stack(a, "Forest", "Island", "Swamp", "Mountain", "Horta")
+        a.hand.append(card(DISC))
+        a.put(DISC)
+        rng_rest.append(tuple(names(a.library)))
+    check(len(set(rng_rest)) > 1, "…the rest are put on the bottom in a random order (not always the same)", rng_rest)
+
+    c = seat(C, 42)                                     # a Saga discovered and cast for free: a cast, so lore 1 and chapter I
+    stack(c, "Forest", AGT, "Plains", "Island", "Swamp")
+    c.hand.append(card(DISC))
+    c.put(DISC)
+    check(perm(c, AGT) is not None and perm(c, AGT).lore == 1, "a Saga discovered and cast for free: lore 1 and chapter I", perm(c, AGT) and perm(c, AGT).lore)
+
+
+def discover_human():
+    b = seat(S, 20, asks=True)                         # a seat a person (or a bot) drives: it is asked
+    stack(b, "Swamp", "Mugato", "Forest")
+    b.hand.append(card(DISC))
+    said = " ".join(b.put(DISC))
+    pend = b.__dict__.get("pending_choices") or []
+    labels = pend[0]["slot"].get("choices") if pend else []
+    check(len(pend) == 1 and labels == ["Cast Mugato without paying its mana cost", "Put Mugato into your hand"],
+          "a driven seat is asked: cast it free, or put it into your hand", (said, labels))
+    check(names(b.exile_zone()) == ["Mugato"] and perm(b, "Mugato") is None and not b.hand, "…the hit waits in exile (face up) while it chooses",
+          names(b.exile_zone()))
+    out = " ".join(b.resolve_choice(pend[0], [{"option": 1}]))
+    check(names(b.hand) == ["Mugato"] and not b.exile_zone() and "I put Mugato into my hand" in out, "it says hand: Mugato is in its hand, out of exile", out)
+
+    b = seat(S, 21, asks=True)
+    stack(b, "Swamp", JIM)
+    v = onto(b, "Horta")                                # something for the free He's Dead to aim at
+    b.hand.append(card(DISC))
+    b.put(DISC)
+    pend = b.__dict__.get("pending_choices") or []
+    out = " ".join(b.resolve_choice(pend[0], [{"option": 0}]))
+    nxt = b.__dict__.get("pending_choices") or []
+    check("I cast He's Dead, Jim without paying its mana cost" in out and names(b.graveyard) == [JIM] and not b.exile_zone(),
+          "it says cast: the spell is cast for free (it is in the graveyard, out of exile)", out)
+    check(len(nxt) == 1 and nxt[0]["slot"].get("kinds") == ["Creature"] and nxt[0]["source"] == JIM,
+          "…and the free spell asks for its own target, like any spell the seat casts", nxt)
+    b.resolve_choice(nxt[0], [{"perm": v, "owner": b}])
+    check(v not in b.battlefield, "…which it then destroys", [p.name for p in b.battlefield])
+
+
+def discover_attack_and_draw():
+    a = seat(C, 30)
+    ship = onto(a, DISC)
+    ship.charge = 6                                     # stationed: a creature, so it can attack
+    stack(a, "Forest", "Mugato", "Plains")
+    said = " ".join(a.attack_triggers(ship, M, [ship]))
+    check("discover 5: I exile Forest, Mugato" in said and perm(a, "Mugato") is not None,
+          "Discovery attacks: discover 5 too (its name's own full stops no longer hide the trigger)", said)
+
+    d = seat(C, 31)
+    onto(d, DATA)
+    stack(d, "Plains", "Island", "Swamp", "Mugato", TERRA, "Forest")   # Mugato is mana value 5: discover 4 passes it by
+    d.draw()
+    check(not d.exile_zone() and perm(d, TERRA) is None and len(d.hand) == 1, "Data: the first card drawn this turn does nothing", names(d.hand))
+    d.draw()
+    said = " ".join(x["text"] for x in d.drain() if x.get("kind") == "say")
+    check("discover 4: I exile Swamp, Mugato, Astute Terraformer" in said and perm(d, TERRA) is not None and "Mugato" in names(d.library),
+          "…the SECOND card drawn this turn: discover 4 (past Mugato, mana value 5, to Astute Terraformer)", said)
+    d.draw()
+    check(len([x for x in d.drain() if "discover" in str(x.get("text"))]) == 0, "…and the third does nothing")
+    for n in (DISC, DATA):
+        check(player.VirtualPlayer.can_run(d, "discover 5", n), f"discover is a sentence the table can carry out ({n}: coverage)")
+
+
 # ── S: a Saga entering by any route ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 def saga_routes():
     a = seat(C, 40)
@@ -201,6 +301,24 @@ def table():
     t = R.Table()
     t.start()                                          # Michael's main 1
     try:
+        t.lands(M, 5, "Forest")
+        t.hand(M, DISC)                                 # (a search shuffles the library: the stacking comes after it)
+        t.hand(M, JIM)
+        c, d = t.call("POST", "/api/brain/topdeck", {"seat": M, "name": JIM})     # host set-up: He's Dead, Jim on top, the first card discover 5 meets
+        assert c == 200, d
+        ev0 = len(t.events(0))
+        c, d = t.act(M, "cast", name=DISC)
+        pend = t.state(M).get("pending_choices") or []
+        opts = [o["label"] for o in (pend[0]["slot"].get("options") or [])] if pend else []
+        check(c == 200 and opts == ["Cast He's Dead, Jim without paying its mana cost", "Put He's Dead, Jim into your hand"],
+              "Michael casts U.S.S. Discovery: discover 5 asks him, on his own seat, cast or hand", (c, d, opts))
+        text = " ".join(e.get("text") or "" for e in t.events(ev0) if e.get("type") == "say")
+        check("discover 5: I exile He's Dead, Jim" in text, "…and the public log names the exiled card", text[-500:])
+        it = pend[0]
+        o = next(x for x in it["slot"]["options"] if x["label"].startswith("Put"))
+        c, d = t.call("POST", "/api/brain/choose", {"seat": M, "id": it["id"], "target": {k: v for k, v in o.items() if k != "label"}}, key=t.keys[M])
+        check(c == 200 and JIM in [x["name"] for x in t.state(M).get("hand", [])], "he says hand: He's Dead, Jim is in his hand", (c, d))
+
         g = t.onto(C, AGT)                              # S: a host put of a Saga, on a real table
         sg = t.perm(C, AGT)
         check(sg is not None and sg.get("lore") == 1, "a host put of All Good Things...: lore 1 on the table", sg)
@@ -240,7 +358,10 @@ def table_spoken():
         t.stop()
 
 
-SECTIONS = [("S a Saga entering by any route", saga_routes),
+SECTIONS = [("D discover: an engine seat", discover_engine),
+            ("D discover: a driven seat is asked", discover_human),
+            ("D discover: on attack, and Data's second draw", discover_attack_and_draw),
+            ("S a Saga entering by any route", saga_routes),
             ("X exile from hand; chapter IV", exile_from_hand),
             ("T creature targets by current type", target_types),
             ("P Astute Terraformer", terraformer),

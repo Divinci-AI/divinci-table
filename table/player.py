@@ -749,6 +749,19 @@ class VirtualPlayer:
                     if not q.face_down and re.search(r"Whenever you draw a card, put a \+1/\+1 counter on", q.card.get("text") or ""):
                         q.counters += 1
                         self.out(kind="say", text=f"{q.name} gets a +1/+1 counter.")
+                if not self.turn:
+                    continue                                # an opening hand or a mulligan is not "drawing a card this turn"
+                tick, k = self.__dict__.get("draws_tick") or (None, 0)
+                k = k + 1 if tick == DEATH_TICK[0] else 1    # cards drawn this turn (any player's turn: "each turn")
+                self.__dict__["draws_tick"] = (DEATH_TICK[0], k)
+                if k == 2 and not probing():
+                    for q in list(self.battlefield):        # Data, Exploring Humanity: "Whenever you draw your second card each turn, discover 4."
+                        g = None if q.face_down else re.search(r"Whenever you draw your second card each turn, ([^.\n]+)\.", q.card.get("text") or "")
+                        if g:
+                            done, left = self.run_effects(q, g.group(1))
+                            for x in done:
+                                self.out(kind="say", text=x)
+                            self.todo += [f"{q.name}: {x}" for x in left]
 
     # ── impulse draw: cards exiled face up from the top of the library that their owner may play for a while ──
     # (All of this lives in the instance dict with setdefault, as plain lists: a game pickled before it existed still loads, with empty zones.)
@@ -1325,6 +1338,81 @@ class VirtualPlayer:
             said.append(f"{p.name} is done: it goes to the graveyard.")
         return said
 
+    # ── discover N (retro 2026-11-16: U.S.S. Discovery's "discover 5" was done by hand) ──
+    def discover(self, n: int, src=None) -> list[str]:
+        """"Exile cards from the top of your library until you exile a nonland card with mana value N or less. Cast it without paying its mana
+        cost or put it into your hand. Put the rest on the bottom in a random order." Every exiled card is named (they are exiled face up). The
+        hit waits in exile while its controller chooses: a driven seat (a person's hand page, or the bot piloting it) is asked, cast or hand; an
+        engine seat casts it unless it is a spell that needs a target or a mode (it keeps that one in hand, where it can aim it later)."""
+        who = self._subject(src)
+        if probing():
+            return [f"{who}: discover {n}."]
+        exiled, hit = [], None
+        while self.library:
+            c = self.library.pop()                         # (the end of the list is the top)
+            exiled.append(c)
+            if "Land" not in (c.get("types") or []) and float(c.get("manaValue") or 0) <= n:
+                hit = c
+                break
+        rest = [c for c in exiled if c is not hit]
+        self.rng.shuffle(rest)
+        for c in rest:
+            self.library.insert(0, c)
+        if not exiled:
+            return [f"{who}: discover {n}: my library is empty, so nothing is discovered."]
+        said = [f"{who}: discover {n}: I exile {', '.join(c['name'] for c in exiled)} from the top of my library."]
+        if rest:
+            what = ("They go" if hit is None else "The other one goes" if len(rest) == 1 else f"The other {len(rest)} go")
+            said.append(f"{what} on the bottom of my library in a random order.")
+        if hit is None:
+            return said + [f"No nonland card with mana value {n} or less: nothing to cast."]
+        self.exile_zone().append(hit)                      # face up, in exile, until it is cast or taken into the hand
+        found = self.__dict__.setdefault("discovered", {})
+        self.__dict__["discover_seq"] = key = self.__dict__.get("discover_seq", 0) + 1
+        found[str(key)] = hit
+        if self.__dict__.get("asks"):
+            opts = [{"label": f"Cast {hit['name']} without paying its mana cost", "do": {"kind": "call", "method": "discover_take", "args": [key, "cast"]}},
+                    {"label": f"Put {hit['name']} into your hand", "do": {"kind": "call", "method": "discover_take", "args": [key, "hand"]}}]
+            keep = self.__dict__.get("spell_name")
+            self.__dict__["spell_name"] = keep or who
+            try:
+                said += self.ask_option(src, f"Discover {n}: {hit['name']} ({hit.get('manaCost') or 'no cost'}). Cast it without paying its mana cost, "
+                                             "or put it into your hand.", opts, label=f"discover {n}: {hit['name']}")
+            finally:
+                self.__dict__["spell_name"] = keep
+            return said
+        types = hit.get("types") or []
+        spell = "Instant" in types or "Sorcery" in types
+        keep_it = spell and (modal_options(hit) or any(not s_.get("optional") for s_ in card_slots(hit)) or kicker_of(hit))
+        return said + self.discover_take(key, "hand" if keep_it else "cast")
+
+    def discover_take(self, key, how: str) -> list[str]:
+        """The discovered card leaves exile: cast without paying its mana cost, or into the hand."""
+        c = (self.__dict__.get("discovered") or {}).pop(str(key), None)
+        ex = self.exile_zone()
+        if c is None or not any(x is c for x in ex):
+            return ["That discovered card is no longer in exile."]
+        ex[:] = [x for x in ex if x is not c]
+        if how != "cast":
+            self.hand.append(c)
+            return [f"I put {c['name']} into my hand."]
+        self.hand.append(c)                                # (cast() takes it from the hand: the free cast is a cast in every other way)
+        self.__dict__["cast_x"] = 0                        # X is 0 in a cast without paying its mana cost
+        self.__dict__["kicked_now"] = False
+        spec = modal_options(c)
+        types = c.get("types") or []
+        if spec and ("Instant" in types or "Sorcery" in types):
+            # a modal spell: cast, then its controller chooses the mode(s), as a trigger's modes are chosen (each runs through the effect engine)
+            self.hand.remove(c)
+            self.graveyard.append(c)
+            self.out(kind="cast", name=c["name"], mv=float(c.get("manaValue") or 0), turn=self.turn)
+            said = [f"I cast {c['name']} without paying its mana cost."] + self.on_cast(c) + self.face_dilemma()
+            src = Perm({"name": c["name"], "types": [], "text": ""}, id=0)
+            return said + self.choose_modes(src, spec[1], n=spec[0], label="choose two" if spec[0] == 2 else "choose one")
+        choose_target, choose_modes = self._choosers(c)
+        said = self.cast(f"cast {c['name']}", c, [], False, choose_target, choose_modes, aim=None)
+        return [said.replace(f"I cast {c['name']}.", f"I cast {c['name']} without paying its mana cost.", 1)]
+
     def exiled_from_hand(self, c: dict, src) -> None:
         """A card exiled from this seat's hand ("Draw two cards, then exile a card from your hand": All Good Things...) goes to its exile zone, face
         up (it is public from now on), and is remembered as exiled WITH the source permanent, for "cards exiled with this Saga" (chapter IV).
@@ -1614,6 +1702,9 @@ class VirtualPlayer:
             self.life += int(m.group(1))
             self.out(kind="life", player=self.name, delta=int(m.group(1)))
             return [f"I gain {m.group(1)} life."]
+        m = re.fullmatch(r"discover (\d+)", low)
+        if m:                                              # U.S.S. Discovery, at Black Alert (enters or attacks); Data, Exploring Humanity
+            return self.discover(int(m.group(1)), src)
         m = re.fullmatch(r"if all cards exiled with this saga share a card type, you gain (\d+) life", low)
         if m:                                              # All Good Things... IV: the cards its chapters exiled from the hand (exiled_from_hand)
             cards = [c for _, c in (getattr(src, "exiled_with", None) or ())]
@@ -3994,6 +4085,9 @@ def _manual(cls):
         """'Whenever this creature attacks' on the attacker and on the Auras and Roles it carries."""
         said = []
         text = "" if c.face_down else (c.card.get("text") or "")
+        short_ = re.split(r",| the ", c.name)[0]
+        if "." in short_:                                    # "Whenever U.S.S. Discovery enters or attacks": the name's own full stops are not sentence ends
+            text = text.replace(c.name, "this permanent").replace(short_, "this permanent")
         enchanted_c = any(a.attached_to == c.id for a in self.battlefield) or "Enchantment" in (c.card.get("types") or [])
         for src in self.battlefield:                         # Kestia: "Whenever an enchanted creature or enchantment creature you control attacks, draw a card."
             if src.face_down:
