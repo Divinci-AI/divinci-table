@@ -478,7 +478,9 @@ def aim_refusal(seat_name: str, slot: dict, owner, p) -> str | None:
     mv_ = 0.0 if (p.token or p.face_down) else float(p.card.get("manaValue") or 0)      # a token or a face-down card has mana value 0
     if slot.get("mv_max") is not None and mv_ > slot["mv_max"]:
         return f"{owner.shown(p)} has mana value {mv_:g}: this needs {slot['mv_max']} or less"
-    if slot.get("subtype") and slot["subtype"].lower() not in [x.lower() for x in (p.card.get("subtypes") or [])] and not p.face_down:
+    if slot.get("of_seat") and owner.name != slot["of_seat"]:          # "for each opponent, … target creature THAT PLAYER controls": one question per opponent
+        return f"{owner.shown(p)} isn't {slot['of_seat']}'s: this question is about {slot['of_seat']}'s creatures"
+    if slot.get("subtype") and slot["subtype"].lower() not in [x.lower() for x in p.subtypes] and not p.face_down:
         return f"{owner.shown(p)} isn't a {slot['subtype']}"
     if slot.get("token_only") and not p.token:
         return f"{owner.shown(p)} isn't a token"
@@ -5362,6 +5364,7 @@ def foe_creatures(seat: str) -> list:
             if x.is_("Creature") and not x.face_down]
 
 
+__import__("player").OPPONENTS[0] = lambda seat: [v_ for n_, v_ in VPS.items() if n_ != seat and n_ not in teammates(seat) and not is_out(n_)]   # "for each opponent" (Worf)
 __import__("player").FOE_CREATURES[0] = lambda seat: [x.name for _, x in foe_creatures(seat)]
 MANUAL_SAID: set = set()
 NOTED: set = set()

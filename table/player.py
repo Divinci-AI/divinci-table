@@ -230,7 +230,7 @@ def num(word: str) -> int:
 SHAPES = [
     # (shape name, regex over the text, side, kinds, player_ok)
     ("damage", re.compile(r"deals (\d+) damage to any target", re.I), "any", ("Creature", "Spacecraft"), True),
-    ("damage", re.compile(r"deals (\d+) damage to target (?:attacking )?creature(?! you control)", re.I), "any", ("Creature",), False),
+    ("damage", re.compile(r"deals (\d+) damage to target (?:attacking )?creature(?! you control)(?: an opponent controls)?", re.I), "any", ("Creature",), False),
     ("damage-x", re.compile(r"deals twice X damage to target creature", re.I), "any", ("Creature",), False),
     # Saavik, Stoic Student
     ("damage-types", re.compile(r"deals X damage to target attacking or blocking creature an opponent controls, where X is the number of creature types among non-Borg creatures you control", re.I),
@@ -277,6 +277,10 @@ SHAPES = [
     ("raise", re.compile(r"Return (up to one )?target ([\w,/' -]+?) cards?(?: with mana value (\d+) or less)? from your graveyard to (your hand|the battlefield)", re.I), "own", (), False),
     ("exile-card", re.compile(r"Exile (up to one )?target card from a graveyard", re.I), "any", (), False),
     ("exile-until", re.compile(r"Exile up to one target (nontoken )?artifact or creature", re.I), "any", ("Artifact", "Creature"), False),
+    # Worf, Intelligence Contractor / Grilka / The Wrath of Khan: "gain control of (up to one) target creature (that player / an opponent controls) (with mana value N or
+    # less) until end of turn" (retro 2026-11-20: the judge did it by hand with bounce / take / put / grant haste). VirtualPlayer.take_control.
+    ("gain-control", re.compile(r"[Gg]ain control of (?:up to one )?target creature(?: (?:that player|an opponent) controls)?(?: with mana value (\d+) or less)?(?: until end of turn)?", re.I),
+     "opp", ("Creature",), False),
     # Malfunctioning Holodeck: exiled until the source leaves the battlefield, then back under its owner's control (Perm.held, VirtualPlayer.return_exiled)
     ("exile-held", re.compile(r"Exile (?:up to one )?(?:another )?target (nonland permanent|creature|artifact|enchantment|artifact or creature) (an opponent controls )?"
                               r"until (?:this \w+|[A-Z][^.,\n]*?) leaves the battlefield", re.I), "opp", ("Creature", "Artifact", "Enchantment", "Planeswalker"), False),
@@ -405,6 +409,7 @@ DIED_THIS_TURN = [False]                    # "if a creature died this turn" (Pl
 DEATH_TICK = [1]                            # moves on each turn: "this ability triggers only once each turn"
 MANUAL_ZONES = ("hand", "battlefield", "graveyard", "exile", "library-top", "library-bottom")      # a person's manual moves (T10)
 COUNTER_KINDS = {"+1/+1": "counters", "charge": "charge", "quest": "quest", "lore": "lore", "stun": "stun", "promotion": "promo", "loyalty": "counters"}
+OPPONENTS = [None]                          # the server sets this: a callable(seat name) -> the VirtualPlayers of that seat's opponents still in the game
 FOE_CREATURES = [None]                      # the server sets this: a callable(seat name) -> names of the face-up creatures the OTHER seats control (see hostile_targets)
 DEATH_HOOK = [None]                         # the server sets this: a creature died on some seat, and every seat's "whenever a creature dies" hears it
 STEP_KEY = [None]                           # the server sets this: a callable naming the step the game is in now. Mana added to a pool ("add {R}{R}")
@@ -417,7 +422,11 @@ RIDER = re.compile(r"(?:If that creature would die this turn, exile it instead"
                    r"|When that creature dies this turn, (?:you )?draw a card"
                    r"|(?:It|That creature) gains [a-z ]+? until end of turn"
                    r"|Then that creature gains [a-z ]+? until end of turn if creatures you control have total power \d+ or greater"
-                   r"|Untap it"
+                   r"|Untap (?:it|that creature|those creatures)"
+                   # Worf / Grilka / The Wrath of Khan: what a control change brings with it (VirtualPlayer._riders)
+                   r"|Until end of turn, (?:they|it) becomes? [A-Z][a-z]+s? in addition to (?:their|its) other types and gains? haste"
+                   r"|Until end of turn, it gains trample, haste, and \"Whenever this creature deals combat damage to a player, create that many tapped Treasure tokens\.?\""
+                   r"|At the beginning of the next combat this turn, gain control of that creature until end of turn"
                    r"|Its controller creates (?:a|two|three) \d+/\d+ [\w ]+? creature tokens?"
                    # 70,000 Light-Years from Home: the TARGET's controller, not the caster, may fetch a basic (VirtualPlayer.offer_basic_to_hand)
                    r"|Its controller may search their library for a basic land card, reveal it, put it into their hand, then shuffle"
@@ -485,7 +494,7 @@ def effect_known(sentence: str, name: str = "Something", aimed: bool = True) -> 
 # The aimed effects whose target must still be the kind of permanent the card names when it resolves (and when it is aimed: server.aim_refusal
 # asks type_refusal too). "Destroy target creature" on a Spacecraft below its station threshold is not a creature spell's target.
 TYPE_CHECKED = frozenset({"destroy", "damage", "damage-x", "damage-types", "exile", "pump", "shrink-etb", "stun", "tap", "fight", "counter", "grant", "no-block",
-                          "unblockable", "exile-with"})
+                          "unblockable", "exile-with", "gain-control"})
 
 
 def type_refusal(p, kinds) -> str | None:
@@ -577,12 +586,17 @@ def card_slots(card: dict, mode_text: str | None = None) -> list[dict]:
         return [{"side": "own" if "you control" in m.group(0).lower() or re.search(r"Untap (?:another )?target permanent you control", text, re.I) else "any",
                  "kinds": ["Creature"] if m.group(2).lower() == "creature" else ["Creature", "Artifact", "Land", "Enchantment"], "optional": not is_spell_, "label": "untap",
                  **({"other": True} if m.group(1) else {})}]
-    lab = {"damage": "damage to", "damage-x": "damage to", "damage-types": "damage to (an attacking or blocking creature)", "flicker-end": "exile until the next end step", "destroy": "destroy", "exile": "exile", "exile-with": "exile (or no target)", "bounce": "return", "pump": "give it that",
+    lab = {"damage": "damage to", "damage-x": "damage to", "damage-types": "damage to (an attacking or blocking creature)", "flicker-end": "exile until the next end step", "destroy": "destroy", "exile": "exile", "exile-with": "exile (or no target)", "gain-control": "gain control of", "bounce": "return", "pump": "give it that",
            "stun": "tap and stun", "tap": "tap", "counter": "counter on", "shrink-etb": "shrink", "grant": "give it that", "unblockable": "give it that (can't be blocked)",
            "no-block": "tap down for blocking (it can't block)", "tuck": "return to its owner's library"}[kind]
     slot = {"side": side, "kinds": [k for k in kinds if k != "Spacecraft"] if kind not in ("exile", "tuck") else list(kinds), "optional": False, "label": lab, "player_ok": pok}
-    if kind == "bounce" and m.group(1):
+    if kind in ("bounce", "gain-control") and m.group(1):
         slot["mv_max"] = int(m.group(1))
+    if kind == "gain-control":
+        slot["side"] = "opp"
+        slot["optional"] = "up to one" in m.group(0).lower() or not is_spell_
+        if re.search(r"for each opponent", text, re.I):
+            slot["each_opp"] = True                        # one question per opponent (ask_choice makes them, with the opponents the table knows)
     if kind == "pump" and m.group("sub").lower() != "creature":
         slot["subtype"] = m.group("sub")                   # "Target Klingon"
     if kind == "flicker-end":
@@ -652,10 +666,20 @@ class Perm:
     exiled_with: tuple = ()
     owner: object = None                    # the seat that OWNS this card when another seat controls it (an assimilated creature): where it goes when it leaves
     orig_card: dict | None = None           # …and the card as printed (on the battlefield it is "a Borg artifact creature"; anywhere else it is itself again)
+    # Temporary control change (Worf, Grilka, The Wrath of Khan; retro 2026-11-20): the SAME permanent moves to the new controller's battlefield (id, counters, damage,
+    # attachments, token-ness kept). `back_to` is the seat that gets it back at the end of the turn (the seat it was taken from); `owner` stays the card's owner,
+    # so a thief's creature that dies goes to its OWNER's graveyard. `treasure_tick`: Grilka's "deals combat damage to a player, create that many tapped Treasure".
+    back_to: object = None
+    treasure_tick: int = 0
     id: int = field(default_factory=lambda: _new_id())
 
     @property
     def name(self): return self.card["name"]
+
+    @property
+    def subtypes(self):
+        """Its creature types NOW: the printed ones plus what "becomes a Warrior in addition to its other types" gave it until end of turn."""
+        return list(self.card.get("subtypes") or []) + [t for t in self.temp_types if t not in (self.card.get("subtypes") or [])]
 
     @property
     def types(self):
@@ -1655,6 +1679,28 @@ class VirtualPlayer:
             if p not in owner.battlefield:
                 continue
             name = owner.shown(p)
+            if low == "at the beginning of the next combat this turn, gain control of that creature until end of turn":
+                # The Wrath of Khan I: the control change waits for the next combat; what follows it in the chapter (untap, haste) comes WITH it
+                rest = (self.__dict__.get("riders") or [])
+                after = [x for x in rest[rest.index(r) + 1:]] if r in rest else []
+                if not probing():
+                    self.__dict__.setdefault("combat_steals", []).append({"perm": p, "owner": owner, "riders": after, "who": who, "turn": self.turn})
+                said.append(f"{name}: at the beginning of the next combat this turn, {self.name} gains control of it until end of turn.")
+                break
+            m = re.fullmatch(r"until end of turn, (?:they|it) becomes? ([a-z]+?)s? in addition to (?:their|its) other types and gains? haste", low)
+            if m:                                           # Worf: a Warrior in addition to its other types, with haste
+                typ = m.group(1).capitalize()
+                if typ not in p.subtypes:
+                    p.temp_types = (*p.temp_types, typ)
+                if "Haste" not in p.temp_kw:
+                    p.temp_kw = (*p.temp_kw, "Haste")
+                said.append(f"{name} is a {typ} in addition to its other types and has haste until end of turn.")
+                continue
+            if low.startswith("until end of turn, it gains trample, haste, and"):      # Grilka: and "deals combat damage to a player, create that many tapped Treasure tokens"
+                p.temp_kw = (*p.temp_kw, *[k for k in ("Trample", "Haste") if k not in p.temp_kw])
+                p.treasure_tick = DEATH_TICK[0]
+                said.append(f"{name} has trample and haste until end of turn, and makes tapped Treasure tokens when it deals combat damage to a player.")
+                continue
             m = re.fullmatch(r"until end of turn, it gets \+(\d+)/\+(\d+) and becomes an? ([a-z]+)", low)
             if m:
                 p.temp = (p.temp[0] + int(m.group(1)), p.temp[1] + int(m.group(2)))
@@ -1671,7 +1717,7 @@ class VirtualPlayer:
                 elif kw:
                     p.temp_kw = (*p.temp_kw, kw)
                     said.append(f"{name} gains {kw.lower()} until end of turn" + (f" (total power {total})." if g else "."))
-            elif low == "untap it":
+            elif low in ("untap it", "untap that creature", "untap those creatures"):
                 p.tapped = False
                 said.append(f"{name} untaps.")
             elif low == "if it's a creature, put a +1/+1 counter on it" and p.is_("Creature"):
@@ -2147,6 +2193,8 @@ class VirtualPlayer:
         shape = effect_shape(t)
         if shape is None:
             return None
+        if shape[0] == "gain-control":
+            return self._gain_control_effect(src, shape, t, aim)
         if shape[0] in ("discard", "exile-hand", "sacrifice") and not aim and not self.__dict__.get("asks"):
             return self._engine_picks(src, shape, t)        # an engine-run seat picks for itself, and says so
         if not aim:
@@ -2173,6 +2221,107 @@ class VirtualPlayer:
                 return [f"{who} deals {shape[1].group(1)} to an opponent."]
             return None
         return self._aimed(src, shape, t, aim.pop(0))
+
+    # ── temporary control change (retro 2026-11-20: Sam played Worf, Intelligence Contractor three times and the judge did it by hand) ──
+    def opponent_seats(self) -> list:
+        """The VirtualPlayers this seat plays against (the server says who; with no table, none are known)."""
+        hook = OPPONENTS[0]
+        return list(hook(self.name)) if hook else []
+
+    @staticmethod
+    def takeable(p: Perm, o, mv_max) -> bool:
+        """May this creature of seat o be aimed at by a "gain control of target creature" now: a creature, mana value within the limit, not hexproof."""
+        if type_refusal(p, ["Creature"]) or "Hexproof" in o.kws(p):
+            return False
+        mv_ = 0.0 if (p.token or p.face_down) else float(p.card.get("manaValue") or 0)
+        return mv_max is None or mv_ <= mv_max
+
+    def best_takeable(self, o, mv_max):
+        """The creature an AI seat takes from seat o: the one with the most power among those it may legally take (ties: the one with the most toughness)."""
+        pool = [q for q in o.battlefield if self.takeable(q, o, mv_max)]
+        return max(pool, key=lambda q: (o.stats(q)[0], o.stats(q)[1], -q.id)) if pool else None
+
+    def _gain_control_effect(self, src, shape, t: str, aim: list) -> list[str] | None:
+        """"[For each opponent,] gain control of (up to one) target creature (that player controls) (with mana value N or less) until end of turn."
+        aim: what a person (or the cast) already named. A seat somebody drives is ASKED for the rest (one question per opponent, "up to one": may name
+        none); an engine seat takes, from each opponent, the creature with the most power it may take. A target that is gone does nothing."""
+        who = self._subject(src)
+        mv_max = int(shape[1].group(1)) if shape[1].group(1) else None
+        each = bool(re.search(r"for each opponent", t, re.I))
+        if probing():
+            return [f"{who}: (gain control)"]
+        opps = self.opponent_seats()                       # [] with no table (an engine test that did not say who the opponents are)
+        if src is not None and src not in self.battlefield:
+            holder = next((o for o in opps for q in o.battlefield if q.id == src.id), None)
+            if holder is not None:                         # the trigger's source came under someone else's control before it resolved: it is no longer this seat's to resolve
+                return [f"{who} is {holder.name}'s now: nothing happens."]
+        n = len(opps) if (each and opps) else 1
+        picks = []
+        while aim and "perm" in aim[0] and len(picks) < n:
+            picks.append(aim.pop(0))
+        said = []
+        for a in picks:
+            said += self._aimed(src, shape, t, a)
+        if self.__dict__.get("answering") or (picks and not each):
+            return said or [f"{who}: no target."]
+        covered = {a["owner"].name for a in picks if a.get("owner") is not None}
+        left = [o for o in opps if o.name not in covered and any(self.takeable(q, o, mv_max) for q in o.battlefield)]
+        if self.__dict__.get("asks"):
+            if opps and not left:
+                return said + ([] if picks else [f"{who}: no creature to gain control of."])
+            return said + self.ask_choice(src, t, of_seats=[o.name for o in left] if (each and opps) else None)
+        if not opps:
+            return said or None                            # an engine seat that does not know who the opponents are: by hand
+        if not left:
+            return said + ([] if picks else [f"{who}: no creature to gain control of."])
+        if each:
+            for o in left:
+                best = self.best_takeable(o, mv_max)
+                said += self._aimed(src, shape, t, {"perm": best, "owner": o})
+            return said
+        cands = [(o, self.best_takeable(o, mv_max)) for o in left]
+        o, best = max(cands, key=lambda x: (x[0].stats(x[1])[0], x[0].stats(x[1])[1]))
+        return said + self._aimed(src, shape, t, {"perm": best, "owner": o})
+
+    def take_control(self, p: Perm, owner, until_eot: bool = True, by: str = "") -> list[str]:
+        """p (a permanent of seat `owner`'s board) comes under THIS seat's control: the same object (id, counters, damage, token-ness) moves across, with what is
+        attached to it; it is summoning sick (untap / haste come as riders); `until_eot`: it goes back to `owner` when the turn is over (clear_until_eot).
+        Its owner is still the card's owner, so it goes to that owner's graveyard if it dies here (move)."""
+        if p not in owner.battlefield or owner is self:
+            return []
+        owner.battlefield.remove(p)
+        carried = [a for a in owner.battlefield if a.attached_to == p.id]
+        for a in carried:
+            owner.battlefield.remove(a)
+            self.battlefield.append(a)
+        real_owner = p.owner or owner
+        p.owner = None if real_owner is self else real_owner
+        p.back_to = owner if until_eot else None
+        p.sick = True
+        p.attacked_turn = 0                                # (turn numbers are per seat: another seat's "it attacked this turn" is not this seat's)
+        self.battlefield.append(p)
+        if not probing():
+            self.__dict__["last_control"] = (p.id, owner.name)
+            self.note_other(owner, f"{by or 'a spell'} gains control of your {owner.shown(p)}" + (" until end of turn." if until_eot else "."))
+        return [f"{self.name} gains control of {owner.shown(p)}" + (" until end of turn." if until_eot else ".")]
+
+    def return_control(self) -> list[str]:
+        """The end of the turn: what this seat took until end of turn goes back to the seat it was taken from (tapped or untapped as it is now)."""
+        said = []
+        for p in [q for q in self.battlefield if q.back_to is not None]:
+            back, p.back_to = p.back_to, None
+            self.battlefield.remove(p)
+            for a in [a for a in self.battlefield if a.attached_to == p.id and a.id != p.id]:
+                self.battlefield.remove(a)
+                back.battlefield.append(a)
+            p.owner = None if (p.owner is None or p.owner is back) else p.owner
+            p.sick = True
+            p.attacked_turn = 0
+            back.battlefield.append(p)
+            said.append(f"{back.shown(p)} returns to {back.name}.")
+            if not probing():
+                self.note_other(back, f"{back.shown(p)} returns to you.")
+        return said
 
     def token_phrase(self, n, power, toughness, words, haste=False, granted=""):
         """"a 2/1 red Klingon Warrior creature token with haste": the name keeps the creature type (it names the art), not the colours.
@@ -2213,7 +2362,8 @@ class VirtualPlayer:
         self.__dict__["last_target"] = (p, owner)
         self._riders("pre", p, owner, who)
         said = self._aimed0(src, shape, text, a)
-        return said + self._riders("post", p, owner, who)
+        where = self if (shape[0] == "gain-control" and owner is not self and p in self.battlefield) else owner      # (it is on THIS board now: its riders are too)
+        return said + self._riders("post", p, where, who)
 
     def _aimed0(self, src, shape, text, a) -> list[str]:
         kind, m = shape[0], shape[1]
@@ -2344,6 +2494,15 @@ class VirtualPlayer:
         why = type_refusal(p, shape[3]) if kind in TYPE_CHECKED else None
         if why:                                            # retro 2026-11-16: He's Dead, Jim destroyed an un-stationed Class-F Shuttlecraft. A target is
             return [f"{name} {why}: it isn't a legal target, so nothing happens."]   # checked by what it is NOW (a Spacecraft is a creature only once stationed)
+        if kind == "gain-control":                         # the creature moves to THIS board; checked again as it resolves (mana value, whose it is)
+            if owner is self:
+                return [f"{name} is already {self.name}'s: nothing happens."]
+            if probing():
+                return [f"{who}: (gain control of {name})"]
+            mv_ = 0.0 if (p.token or p.face_down) else float(p.card.get("manaValue") or 0)
+            if m.group(1) and mv_ > int(m.group(1)):
+                return [f"{name} has mana value {mv_:g}: it isn't a legal target (this needs {m.group(1)} or less), so nothing happens."]
+            return self.take_control(p, owner, until_eot="until end of turn" in text.lower(), by=who)
         if kind == "damage":
             return owner.deal_damage(p, int(m.group(1)), source=who)
         if kind == "damage-x":
@@ -2483,13 +2642,18 @@ class VirtualPlayer:
             self.todo += [f"{who}: {x}" for x in left]
         return said
 
-    def ask_choice(self, src, sentence, kind="effect", role=None) -> list[str]:
+    def ask_choice(self, src, sentence, kind="effect", role=None, of_seats=None) -> list[str]:
         """Park an aimed trigger until this seat answers (the `choose` action). Plain data: it survives a snapshot. A sentence with two targets asks twice."""
         name = src.name if src is not None else (self.__dict__.get("spell_name") or "That")      # (a spell names itself: "Final Frontier", not "That")
         slots = card_slots({"name": name, "types": ["Instant"]}, sentence) if kind == "effect" else \
             [{"side": "own", "kinds": ["Creature"], "optional": False, "label": f"{role} Role on"}]
         if not slots:
             return []
+        if kind == "effect" and slots[0].get("each_opp") and of_seats is not None:
+            # "for each opponent, gain control of up to one target creature that player controls": one question per opponent (of_seats: the ones with a creature to take)
+            if not of_seats:
+                return []
+            slots = [{**slots[0], "of_seat": n_, "label": f"{slots[0].get('label')} ({n_}'s creature)"} for n_ in of_seats]
         for sl in slots:
             if sl.get("other") and src is not None:
                 sl["not_id"] = src.id                      # "another": never the source itself
@@ -2775,7 +2939,11 @@ class VirtualPlayer:
             return self.add_role(aim[0]["perm"], item["role"]) + self.resume_deferred()
         src = next((p for p in self.battlefield if p.id == item["source_id"]), None) or \
             Perm({"name": item["source"], "types": [], "text": ""}, id=item["source_id"] or 0)   # gone since it triggered (a "dies" trigger): its name still speaks
-        said = self._one_effect(src, item["text"], aim)
+        self.__dict__["answering"] = True                   # (a question the seat just answered is not asked again: a declined "up to one" stays declined)
+        try:
+            said = self._one_effect(src, item["text"], aim)
+        finally:
+            self.__dict__["answering"] = False
         return [f"{item['source']}: {x}" for x in (said or [f"the table can't do this: {item['text']}"])] + self.resume_deferred()
 
     def note_other(self, owner, text):
@@ -3485,7 +3653,8 @@ class VirtualPlayer:
                         best = max(others, key=lambda k: self.stats(k)[0])
                         aim = [{"perm": best, "owner": self}]
                         said.append(f"(No target named: {self.shown(best)}, my biggest creature.)")
-            if self.can_run(line) and (aim or not aimed or self.__dict__.get("asks")):
+            gain_ = aimed and effect_shape(line)[0] == "gain-control"          # (an engine seat takes its own: _gain_control_effect)
+            if self.can_run(line) and (aim or not aimed or self.__dict__.get("asks") or gain_):
                 done, left = self.run_effects(p, line, aim=list(aim))
                 said += done
                 for x in left:
@@ -4198,6 +4367,19 @@ def _manual(cls):
             return []
         self.__dict__["combat_turn"] = self.turn
         said = []
+        for e in self.__dict__.pop("combat_steals", None) or []:      # The Wrath of Khan: "At the beginning of the next combat this turn, gain control of that creature until end of turn"
+            if e["turn"] != self.turn or e["perm"] not in e["owner"].battlefield:
+                said.append(f"{e['perm'].name} has left: nothing to take.")
+                continue
+            if e["owner"] is self:
+                continue
+            said += self.take_control(e["perm"], e["owner"], until_eot=True, by=e["who"])
+            keep = self.__dict__.get("riders")
+            self.__dict__["riders"] = e["riders"]
+            try:
+                said += self._riders("post", e["perm"], self, e["who"])
+            finally:
+                self.__dict__["riders"] = keep or []
         for p in list(self.battlefield):
             if p.face_down:
                 continue
@@ -4270,6 +4452,12 @@ def _manual(cls):
                 if k:
                     self.draw(k)
                     said.append(f"It was turned face up this turn: I draw {'a card' if k == 1 else f'{k} cards'}.")
+            if c.treasure_tick and c.treasure_tick == DEATH_TICK[0]:        # Grilka's "create that many tapped Treasure tokens"
+                before = len(self.battlefield)
+                self.artifact_token("Treasure", n)
+                for t_ in self.battlefield[before:]:
+                    t_.tapped = True
+                said.append(f"{self.shown(c)} deals combat damage to a player: I create {n} tapped Treasure token{'s' if n != 1 else ''}.")
             kws = self.kws(c, my_turn=True) if lki is None else list(lki.get("kws") or [])
             if "Lifelink" in kws or (pegasus_lifelink and "Pegasus" in c.name):
                 life[self.name] = life.get(self.name, 0) + n
@@ -4307,6 +4495,10 @@ def _manual(cls):
                 continue
             own, xc = (x.owner or self), (x.orig_card or x.card)   # (an assimilated creature: its owner's zones, and the card as printed)
             if own is not self and not probing():
+                if own.commander is not None and xc["name"] == own.commander["name"]:
+                    own.cmdr_in_zone = True                # a stolen commander that leaves: back to its OWNER's command zone
+                    self.note_other(own, f"{xc['name']} (your commander) left the battlefield: it is in your command zone.")
+                    continue
                 {"hand": own.hand, "exile": own.exile_zone()}.get(to, own.graveyard).append(xc) if not (to == "library" and x is p) else \
                     (own.library.insert(0, xc) if where == "bottom" else own.library.append(xc))
                 if to == "library" and where == "shuffle":
@@ -4995,9 +5187,11 @@ def _manual(cls):
         for p in self.battlefield:
             p.temp, p.base_override = (0, 0), None
             p.damage, p.temp_kw, p.temp_types = 0, (), ()
+        self.__dict__["combat_steals"] = []                 # (a Wrath of Khan whose "next combat" never came)
+        gave_back = self.return_control()                   # "until end of turn": what this seat took goes back to whom it was taken from
         self.__dict__["mana_pool"] = None                   # mana empties
         back = self.return_delayed()                       # (a delayed return whose end step the table never ran: now, not never)
-        return back + self.impulse_expire(my_turn_ended=ended is not None and self.name in ended)
+        return gave_back + back + self.impulse_expire(my_turn_ended=ended is not None and self.name in ended)
 
     def activate(self, ref, x=0, index=None, target=None, pick=None, put=None, bottom=None, mode=None, sac_ref=None, target_owner=None,
                  tap_refs=None, sorcery_ok=None, by_hand=False):
