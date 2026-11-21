@@ -49,6 +49,7 @@ round. So it is the host's choice, and off unless asked for: fine for a rehearsa
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -57,6 +58,7 @@ import secrets
 import threading
 import time
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -197,6 +199,7 @@ class Draft:
         self.banter.on_line = lambda e: self.voice.speak(e["who"], e["text"]) if not self.quiet else None
         self.decks: dict[int, dict] | None = None  # after the draft: seat -> {"main": {card id: n}, "basics": {land: n}}
         self.ready: set[int] = set()               # seats that pressed "I'm ready" on a legal deck (saved with the decks)
+        self.sb: dict[int, dict] = {}              # seat -> sideboarding between games (see game_finished); saved with the decks
         self.match: dict | None = self._load_match()   # {"links": {player name: url}, "note": str}: the host's handoff, never logged
         self.tokens = {secrets.token_urlsafe(16): s for s in NAMES}
         self.broadcast_key = secrets.token_urlsafe(16)  # the stream's own secret: opens /broadcast and nothing else
@@ -307,6 +310,13 @@ class Draft:
                 kept.add(seat)
             else:
                 self.decks[seat] = self._suggest(seat)
+        for s, st in (saved.get("sideboard") or {}).items():    # an older file has none: no game has been played
+            try:
+                self.sb[int(s)] = {"games": [str(g) for g in st.get("games") or []][-20:], "open": bool(st.get("open")),
+                                   "played": st.get("played") if isinstance(st.get("played"), dict) else None,
+                                   "lh": str(st.get("lh") or ""), "unlinked": bool(st.get("unlinked")), "winner": str(st.get("winner") or "")[:40]}
+            except (TypeError, ValueError, AttributeError):
+                continue
         for s in saved.get("ready") or []:           # an older file has no "ready": nobody is ready
             try:
                 seat = int(s)
@@ -327,7 +337,7 @@ class Draft:
         f = LIVE / "draft-decks.json"
         f.touch(mode=0o600)
         f.write_text(json.dumps({"seed": self.seed, "decks": {str(k): v for k, v in (self.decks or {}).items()},
-                                 "ready": sorted(self.ready)}))
+                                 "ready": sorted(self.ready), "sideboard": {str(k): v for k, v in self.sb.items()}}))
         for seat, name in NAMES.items():
             dk = self.decks[seat]
             lines = [f"{n} {self.cards[i]['name']}" for i, n in dk["main"].items() if n > 0]
@@ -479,6 +489,7 @@ class Draft:
                     links[name] = url
                 note = "".join(ch for ch in str(body.get("note") or "") if ch >= " " and ch != "\x7f")[:200]
                 self.match = {"links": links, "note": note, "scores": dict((self.match or {}).get("scores") or {})}   # (a re-published link keeps the score)
+            self._sb_links_changed()
             f = LIVE / "draft-match.json"
             if self.match:
                 private_write(f, json.dumps({"seed": self.seed, **self.match}))
@@ -486,9 +497,78 @@ class Draft:
                 f.unlink(missing_ok=True)
             return 200, {"ok": True, "published": sorted(self.match["links"]) if self.match else []}
 
+    # ---- sideboarding between games: a finished game opens a sideboard step for that seat; the next game's links close it
+    @staticmethod
+    def _lh(link) -> str:
+        return hashlib.sha256(link.encode()).hexdigest()[:16] if link else ""      # the link carries a key: only a digest of it is ever kept
+
+    def game_finished(self, seat: int, game_id: str, winner: str = "") -> tuple[int, dict]:
+        """The host (or the table watcher) says the game at this seat's table is over. The seat's deck as it was played is kept (so the page
+        can show what changed), the ready flag is cleared (the next game waits for everyone to say "Ready for game N" again), and the
+        sideboard step opens. The same game id twice does nothing. Only a person's seat has a sideboard (an agent builds its own deck)."""
+        with self.lock:
+            if not self.done:
+                return 409, {"error": "the draft is not over yet"}
+            if seat not in HUMANS:
+                return 400, {"error": "only a person's seat has a sideboard"}
+            gid = "".join(ch for ch in str(game_id) if ch.isalnum() or ch in "-_.")[:64]
+            if not gid:
+                return 400, {"error": "a game id is needed"}
+            self._decks_init()
+            st = self.sb.setdefault(seat, {"games": [], "open": False, "played": None, "lh": "", "unlinked": False, "winner": ""})
+            if gid in st["games"]:
+                return 200, {"ok": True, "new": False, "game": len(st["games"])}
+            st["games"] = (st["games"] + [gid])[-20:]
+            dk = self.decks[seat]
+            st.update(open=True, played={"main": dict(dk["main"]), "basics": dict(dk["basics"])}, unlinked=False,
+                      lh=self._lh(((self.match or {}).get("links") or {}).get(NAMES[seat])),
+                      winner=winner if winner in NAMES.values() else "")
+            self.ready.discard(seat)
+            self._write_decks()
+            return 200, {"ok": True, "new": True, "game": len(st["games"])}
+
+    def _sb_links_changed(self) -> None:
+        """After every publish: a seat whose table link went away and came back (or changed) is in a new game: its sideboard closes."""
+        links = (self.match or {}).get("links") or {}
+        changed = False
+        for seat, st in self.sb.items():
+            if not st["open"]:
+                continue
+            link = links.get(NAMES[seat])
+            if link is None:
+                if not st["unlinked"]:
+                    st["unlinked"], changed = True, True
+            elif st["unlinked"] or self._lh(link) != st["lh"]:
+                st.update(open=False, played=None, unlinked=False)
+                changed = True
+        if changed and self.decks is not None:
+            self._write_decks()
+
+    def table_watch_once(self, fetch) -> int:
+        """Ask each person's published table (loopback or a trusted tunnel: the host published it) whether its game is over; fetch(origin, path)
+        returns parsed JSON or None. Only /api/phase and /api/game/id are read, both public on a table. Returns how many sideboards opened."""
+        with self.lock:
+            todo = [(s, n, (self.match or {}).get("links", {}).get(n)) for s, n in NAMES.items()
+                    if s in HUMANS and self.done and not self.sb.get(s, {}).get("open")]
+        opened = 0
+        for seat, name, link in todo:
+            if not link:
+                continue
+            u = urllib.parse.urlsplit(link)
+            origin = f"{u.scheme}://{u.netloc}"
+            ph = fetch(origin, "/api/phase")
+            if not isinstance(ph, dict) or not (ph.get("game_over") or ph.get("winner")):
+                continue
+            gid = (fetch(origin, "/api/game/id") or {}).get("game_id")
+            if gid and self.game_finished(seat, gid, ph.get("winner") if isinstance(ph.get("winner"), str) else "")[1].get("new"):
+                opened += 1
+        return opened
+
     def match_for(self, seat: int) -> dict:
         """What THIS seat may know about the match: its own link (never anyone else's) and where things stand."""
         with self.lock:
+            if self.done:
+                self._decks_init()
             link = (self.match or {}).get("links", {}).get(NAMES[seat])
             if link:
                 status = "ready"
@@ -496,8 +576,12 @@ class Draft:
                 if self.done:
                     self._decks_init()
                 status = "starting" if self.done and all(s in self.ready for s in NAMES) else "waiting"
+            st = self.sb.get(seat) or {}
+            sb = {"open": bool(st.get("open")), "over": len(st.get("games") or [])}                   # which game just ended; the next is over + 1
+            if sb["open"]:
+                sb.update(game=sb["over"] + 1, winner=st.get("winner") or "", played=st.get("played"))  # (this seat's own deck as it was played)
             return {"status": status, "link": link, "note": (self.match or {}).get("note", ""),
-                    "score": ((self.match or {}).get("scores") or {}).get(NAMES[seat], "")}   # this player's own match: public information
+                    "score": ((self.match or {}).get("scores") or {}).get(NAMES[seat], ""), "sideboard": sb}   # this player's own match: public information
 
     @staticmethod
     def _card(c: dict) -> dict:
@@ -661,9 +745,13 @@ body.done #rdybar{display:flex}body.done{padding-bottom:150px}
 #rdyc{display:flex;gap:10px;align-items:center;flex-wrap:wrap}#rdymsg{font-size:14px;color:#cfd8e0}
 #rdyb{font-size:17px;padding:12px 26px}
 #rdyb.join{background:#e9b44c;color:#10151a;font-weight:800;font-size:20px;padding:14px 34px;animation:pulse 1s infinite}
+#sbbar{display:none;background:#3a2c0d;border-bottom:2px solid #e9b44c;padding:10px 16px;font-size:15px;line-height:1.35}
+body.sbo #sbbar{display:block}#sbbar b{display:block;font-size:19px;color:#ffd77a}#sbbar .sbd{color:#cfd8e0;font-size:13px;margin-top:4px}
+#sbbar .sbj{display:flex;gap:8px;margin-top:8px}#sbbar .sbj button{flex:1;padding:10px 6px;font-size:14px}
 @media (max-width:700px){#rdybar{padding:10px 16px}#rdyc{width:100%}#rdyb{flex:1}body.done #ttb{bottom:150px}body.done #tt{bottom:210px}}
 </style></head><body>
 <header><b>Star Trek draft</b><span id="who"></span><span id="prog" class="st"></span><span id="wait" class="wait"></span><span style="flex:1"></span><button class="sm" id="sfxb" title="sound effects">🔊</button></header>
+<div id="sbbar" role="status"></div>
 <main><div id="packcol"><div id="pack"></div><div id="bar"><span id="cnt"></span><button id="go" disabled>Take this card</button></div></div>
 <div id="side"><h3>YOUR POOL (<span id="np">0</span>)</h3><div id="sum"></div><div id="pool"></div><div id="ed"></div></div></main>
 <div id="rdybar"><div id="rdys"></div><div id="rdyc"></div></div>
@@ -743,10 +831,10 @@ function drawEd(){if(!DK)return;const st=stats(),g=groups();const need=40-st.tot
   <div class="vis"><div class="vc">  <div class="m" style="margin-top:8px">${Object.entries(st.pip).filter(([k,n])=>n>0).map(([k,n])=>`<span style="margin-right:10px"><i class="d d-${k}"></i> ${n}`+"</span>").join("")} <span>mana curve</span></div>
   <div class="curve">${st.curve.map((n,i)=>`<div><i style="height:${Math.round(n/mx*44)}px"></i>${n||""}<br>${i===7?"7+":i}</div>`).join("")}</div></div>
   <div class="vt"><div class="m">card types <span style="opacity:.7">(bar = in deck, tick = in pool)</span></div>${typeRows(st)}</div></div>
-  <div class="cols"><div><h3>IN YOUR DECK</h3>${byCmc.map(x=>costRow(x.c,0,x.owned,DK.main[x.c.id])).join("")||"<div class='m'>nothing yet</div>"}
+  <div class="cols"><div><h3 id="sbdeck">IN YOUR DECK</h3>${byCmc.map(x=>costRow(x.c,0,x.owned,DK.main[x.c.id])).join("")||"<div class='m'>nothing yet</div>"}
    <h3>BASIC LANDS</h3>${BAS.map(([b,k])=>`<div class="er${DK.basics[b]?" in":""}"><i class="d d-${k}"></i><span class="nm">${b}</span>
     <button class="pm" data-act="bsub" data-b="${b}" ${DK.basics[b]?"":"disabled"}>−</button><span class="q">${DK.basics[b]||0}</span><button class="pm" data-act="badd" data-b="${b}">+</button></div>`).join("")}</div>
-  <div><h3>YOUR POOL (${g.reduce((a,x)=>a+x.owned,0)}): tap + to add</h3>${g.sort((a,b)=>order(a.c).localeCompare(order(b.c))||a.c.name.localeCompare(b.c.name)).map(x=>costRow(x.c,0,x.owned,DK.main[x.c.id]||0)).join("")}</div></div><pre id="cp" class="m" style="display:none"></pre>`}
+  <div><h3 id="sbpool">YOUR POOL (${g.reduce((a,x)=>a+x.owned,0)}): tap + to add</h3>${g.sort((a,b)=>order(a.c).localeCompare(order(b.c))||a.c.name.localeCompare(b.c.name)).map(x=>costRow(x.c,0,x.owned,DK.main[x.c.id]||0)).join("")}</div></div><pre id="cp" class="m" style="display:none"></pre>`;drawSb()}
 function touch(){dirty=true;saveMsg="saving…";clearTimeout(saveT);saveT=setTimeout(saveDeck,400);drawEd()}
 async function saveDeck(){try{const r=await fetch("/api/deck?k="+K,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(DK)});const d=await r.json();
  if(d.error){saveMsg="not saved: "+d.error}else{saveMsg="saved ✓"}}catch(e){saveMsg="not saved (offline?)"}
@@ -765,20 +853,33 @@ document.addEventListener("click",async e=>{const b=e.target.closest&&e.target.c
  window.scrollTo(0,sc)});
 
 // ---- "I'm ready" and the match handoff: my own link arrives from /api/match (never anyone else's) once the host publishes it
-let RDY=[],MY_READY=false,MATCH={status:"waiting",link:null,note:""},AUTOM=false,RMSG="",LASTR="",MBUSY=false,CONF=false;try{AUTOM=localStorage.getItem("automatch")==="1"}catch(e){}
+let RDY=[],MY_READY=false,MATCH={status:"waiting",link:null,note:""},AUTOM=false,RMSG="",LASTR="",MBUSY=false,CONF=false,SB={open:false},SBG=0;try{AUTOM=localStorage.getItem("automatch")==="1"}catch(e){}
 const lastOpened=()=>{try{return localStorage.getItem("matchopened")||""}catch(e){return ""}};
 function openMatch(){const l=MATCH.link;if(!l||!/^https?:\/\//i.test(l))return;const w=window.open(l,"_blank");if(w){try{w.opener=null}catch(e){}}else{RMSG="Your browser blocked the pop-up: press Join the match.";LASTR="";drawRdy()}}
 function drawRdy(){if(!DONE)return;const st=DK?stats():null,tot=st?st.total:0,legal=tot>=40;
- const strip="Ready: "+RDY.map(p=>p.ready?`<span class="ok">${esc(p.name)} ✓</span>`:`<span class="bld">${esc(p.name)} … (building)</span>`).join(", ")+(MATCH.status==="ready"?"":` <span class="m">· Match starting when everyone is ready…</span>`);
+ const strip="Ready: "+RDY.map(p=>p.ready?`<span class="ok">${esc(p.name)} ✓</span>`:`<span class="bld">${esc(p.name)} … (${SB.open?"not ready":"building"})</span>`).join(", ")+(MATCH.status==="ready"?"":` <span class="m">· Match starting when everyone is ready…</span>`);
  let h;
- if(MATCH.status==="ready"&&MATCH.link)h=`<span id="rdymsg">${esc(MATCH.note||"Your match is ready.")}</span><label class="m"><input type="checkbox" id="rdyauto" ${AUTOM?"checked":""}> open automatically</label><button id="rdyb" class="join" data-rdy="join">Join the match</button>${MATCH.score?`<span class="m" id="rdyscore">Match: <b>${esc(MATCH.score)}</b></span>`:""}`;
- else if(CONF&&!MY_READY)h=`<span id="rdymsg">Ready with ${tot} cards? Editing your deck afterwards cancels ready.</span><button id="rdyb" data-rdy="ready-yes">Yes, I'm ready</button><button class="sm" data-rdy="ready-no">Not yet</button>`;
- else if(MY_READY)h=`<span id="rdymsg">${MATCH.status==="starting"?"Everyone is ready. Match starting…":"Ready ✓ — waiting for others"} <span class="m">(editing your deck cancels ready)</span></span><button class="sm" data-rdy="unready">Unready</button>`;
- else h=`<span id="rdymsg">${RMSG||(legal?(tot===40?"Your deck has 40 cards.":"Your deck has "+tot+" cards (40 is the minimum).") :"Add "+(40-tot)+" more to be ready.")}</span><button id="rdyb" data-rdy="ready">I'm ready</button>`;
+ const gn=SB.open?"game "+SB.game:"";
+ if(MATCH.status==="ready"&&MATCH.link&&!SB.open)h=`<span id="rdymsg">${esc(MATCH.note||"Your match is ready.")}</span><label class="m"><input type="checkbox" id="rdyauto" ${AUTOM?"checked":""}> open automatically</label><button id="rdyb" class="join" data-rdy="join">Join the match</button>${MATCH.score?`<span class="m" id="rdyscore">Match: <b>${esc(MATCH.score)}</b></span>`:""}`;
+ else if(CONF&&!MY_READY)h=`<span id="rdymsg">Ready${gn?" for "+gn:""} with ${tot} cards? Editing your deck afterwards cancels ready.</span><button id="rdyb" data-rdy="ready-yes">Yes, I'm ready</button><button class="sm" data-rdy="ready-no">Not yet</button>`;
+ else if(MY_READY)h=`<span id="rdymsg">${MATCH.status==="starting"?(gn?"Everyone is ready. Game "+SB.game+" starting…":"Everyone is ready. Match starting…"):"Ready"+(gn?" for "+gn:"")+" ✓ — waiting for others"} <span class="m">(editing your deck cancels ready)</span></span><button class="sm" data-rdy="unready">Unready</button>`;
+ else h=`<span id="rdymsg">${RMSG||(legal?(tot===40?"Your deck has 40 cards.":"Your deck has "+tot+" cards (40 is the minimum).") :"Add "+(40-tot)+" more to be ready.")}</span><button id="rdyb" data-rdy="ready">${gn?"Ready for "+gn:"I'm ready"}</button>`;
  const sig=strip+"|"+h;if(sig===LASTR)return;LASTR=sig;document.getElementById("rdys").innerHTML=strip;document.getElementById("rdyc").innerHTML=h;
- document.title=MATCH.status==="ready"?"▶ Match ready: Star Trek draft":"Star Trek draft"}
+ if(!SB.open)document.title=MATCH.status==="ready"?"▶ Match ready: Star Trek draft":"Star Trek draft"}
+function sbDiff(){if(!SB.open||!SB.played||!DK)return"";const out=[],inn=[],pm=SB.played.main||{},pb=SB.played.basics||{};
+ new Set([...Object.keys(pm),...Object.keys(DK.main)]).forEach(id=>{const d=(DK.main[id]||0)-(pm[id]||0),nm=POOL[id]?POOL[id].name:"a card";if(d>0)inn.push("+"+d+" "+nm);else if(d<0)out.push("−"+(-d)+" "+nm)});
+ BAS.forEach(([b])=>{const d=(DK.basics[b]||0)-(pb[b]||0);if(d>0)inn.push("+"+d+" "+b);else if(d<0)out.push("−"+(-d)+" "+b)});
+ const all=inn.concat(out);return all.length?"Changes since game "+SB.over+": "+all.map(esc).join(", "):"No changes since game "+SB.over+" yet."}
+function drawSb(){document.body.classList.toggle("sbo",!!SB.open);const el=document.getElementById("sbbar");if(!el)return;
+ if(!SB.open){el.innerHTML="";SBG=0;return}
+ if(SBG!==SB.game){SBG=SB.game;try{SFX.play("packopen")}catch(e){}window.scrollTo(0,0)}
+ const hasT=!!(MATCH&&MATCH.link),h=`<b>Game ${SB.over} is over${SB.winner?": "+esc(SB.winner)+" won":""}. Sideboard, then press Ready.</b>Swap cards between your pool and your deck (40 cards or more). Your deck is private; the table starts game ${SB.game} when everyone is ready.<div class="sbd">${sbDiff()}</div>
+  <div class="sbj"><button class="sm" data-jump="sbdeck">My deck</button><button class="sm" data-jump="sbpool">My pool</button>${hasT?`<button class="sm" data-sbtable="1">Last table</button>`:""}</div>`;
+ if(el.dataset.h!==h){el.dataset.h=h;el.innerHTML=h}
+ document.title="Game "+SB.over+" is over: sideboard"}
+document.addEventListener("click",e=>{if(e.target.closest&&e.target.closest("[data-sbtable]")){openMatch();return}const j=e.target.closest&&e.target.closest("[data-jump]");if(j){const t=document.getElementById(j.dataset.jump);if(t)t.scrollIntoView({block:"start"})}});
 async function matchPoll(){if(MBUSY)return;MBUSY=true;try{const m=await (await fetch("/api/match?k="+K,{cache:"no-store"})).json();
- if(m&&m.status){const was=MATCH.link;MATCH=m;if(m.link&&m.link!==was){SFX.play("fanfare");if(AUTOM&&lastOpened()!==m.link){try{localStorage.setItem("matchopened",m.link)}catch(e){}openMatch()}}drawRdy()}}catch(e){}MBUSY=false}
+ if(m&&m.status){const was=MATCH.link;MATCH=m;SB=m.sideboard||{open:false};drawSb();if(m.link&&m.link!==was){SFX.play("fanfare");if(AUTOM&&lastOpened()!==m.link){try{localStorage.setItem("matchopened",m.link)}catch(e){}openMatch()}}drawRdy()}}catch(e){}MBUSY=false}
 document.getElementById("rdyc").addEventListener("click",async e=>{const b=e.target.closest&&e.target.closest("[data-rdy]");if(!b)return;const a=b.dataset.rdy;
  if(a==="join"){openMatch();return}
  if(a==="ready-no"){CONF=false;LASTR="";drawRdy();return}
@@ -945,6 +1046,37 @@ poll();setInterval(poll,2000);
 """
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)    # no proxy, never follows a redirect off the published host
+
+
+def fetch_table(origin: str, path: str):
+    """GET a public table route (/api/phase, /api/game/id) on the origin of a link the host published; parsed JSON, or None on any problem."""
+    try:
+        with _OPENER.open(urllib.request.Request(origin + path, headers={"User-Agent": "draft-table-watch"}), timeout=4) as r:
+            return json.loads(r.read(65536) or b"{}")
+    except (OSError, ValueError):
+        return None
+
+
+def watch_tables(dr: Draft, every: float = 4.0, fetch=fetch_table) -> threading.Thread:
+    """A background look at each person's table: when its game is over, that person's sideboard opens (Draft.table_watch_once)."""
+    def run():
+        while True:
+            time.sleep(every)
+            try:
+                dr.table_watch_once(fetch)
+            except Exception as e:                     # never let the watcher die
+                print(f"table watch: {type(e).__name__}: {e}", flush=True)
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t
+
+
 def make_handler(dr: Draft):
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -1042,6 +1174,18 @@ def make_handler(dr: Draft):
                 except ValueError:
                     return self._json(400, {"error": "bad request"})
                 return self._json(code, out)
+            if path == "/api/match/game-over":           # host only: {"player": "Sam", "game": "<table game id>", "winner": "Sam"?}: opens that player's sideboard
+                if not self._host_only():
+                    return self._json(403, {"error": "host only"})
+                try:
+                    b = json.loads(body or b"{}")
+                    who = {n.lower(): s for s, n in NAMES.items()}.get(str(b.get("player")).lower())
+                except (ValueError, AttributeError):
+                    return self._json(400, {"error": "bad request"})
+                if who is None:
+                    return self._json(400, {"error": "unknown player"})
+                code, out = dr.game_finished(who, b.get("game"), b.get("winner") or "")
+                return self._json(code, out)
             if seat is None:
                 return self._json(403, {"error": "this draft needs your own link"})
             if path == "/api/ready":
@@ -1133,4 +1277,6 @@ if __name__ == "__main__":
         dr.catch_up()                                  # nobody is waited on (every named seat is a bot): the draft runs by itself
     write_key_files(dr)                               # the links (people, broadcast) and the AI seats' tokens: 0600, the same after --keep
     print(f"draft seed {a.seed} on http://127.0.0.1:{a.port}/ ; links in {links}", flush=True)
+    if os.environ.get("DRAFT_TABLE_WATCH", "1") != "0":
+        watch_tables(dr)                               # (DRAFT_TABLE_WATCH=0: the host reports a finished game itself, POST /api/match/game-over)
     ThreadingHTTPServer(("127.0.0.1", a.port), make_handler(dr)).serve_forever()

@@ -75,3 +75,17 @@ python3 draft/test_broadcast.py                             # every reveal mode,
 python3 draft/test_broadcast_bots.py                        # a --bot seat: four columns, its picks hidden unless asked for
 python3 draft/test_broadcast.py --demo --reveal delayed     # a self-driving draft to look at (prints the link)
 ```
+
+## Sideboarding between games (2026-11-20)
+When a person's table reports its game over, that person's draft page opens a **sideboard step**: an amber banner ("Game 1 is over: Sam won.
+Sideboard, then press Ready."), their own deck as it was played (so the page can list the changes), the same editor as after the draft
+(pool, deck, basics, 40 cards or more), and a **Ready for game N** button (the Yes / Not yet confirm stays). Their ready flag is cleared
+when the game ends, so the next launch of `match_when_ready.sh` waits for it. The deck `.txt` the launcher converts is rewritten on every
+save, so it always holds the latest deck. Decks stay private: a page only ever gets its own `sideboard` object from `/api/match`.
+- The game's end is read by the draft server from each person's *published* table link (public `GET /api/phase` and `/api/game/id` only; no
+  redirects, no proxy; `DRAFT_TABLE_WATCH=0` turns it off), or reported by the host: `POST /api/match/game-over {"player","game","winner"?}`
+  (host only, same rule as `/api/match/publish`).
+- The sideboard closes when that person's table link is withdrawn and published again, or is a different link (a new game). A tunnel that
+  only moves for the other player does not close it.
+python3 draft/test_sideboard.py                              # the server side, offline (a stand-in table for the watcher)
+node draft/test_sideboard_e2e.cjs                            # the phone page at 390x844 (PW=<node_modules/@playwright/test>)
