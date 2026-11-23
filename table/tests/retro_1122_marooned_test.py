@@ -212,7 +212,7 @@ def c_hold_and_beams():
     sa.turn = 3
     said, _ = sa.begin_turn()
     check(h.tapped, "the enchanted permanent does NOT untap", [(p.name, p.tapped) for p in sa.battlefield])
-    check(any(f"{HORTA} doesn't untap this turn (Marooned holds it)" in x for x in said), "…and says so in its own words", said)
+    check(f"{HORTA} (Marooned) doesn't untap this turn" in " ".join(said), "…and says so in its own words", said)
 
     # stun together: it doesn't untap, so the "if it would untap" counter never fires
     mi, sa = seat(M, 19), seat("Fusion", 20)
@@ -357,7 +357,7 @@ def e_real_table():
               "across the controller's untap step: still tapped, the Aura still there",
               ((t.perm(C, HORTA) or {}).get("tapped"), t.perm(C, MAROONED) is not None))
         text = " ".join(e.get("text") or "" for e in t.events(ev0) if e.get("type") == "say")
-        check(f"{HORTA} doesn't untap this turn (Marooned holds it)" in text, "…and the table said so", text[-700:])
+        check(f"{HORTA} (Marooned) doesn't untap this turn" in text, "…and the table said so", text[-700:])
 
         c, d = t.act(C, "end")                                   # the turn passes on: Claude's NEXT turn comes after Michael's
         ph = t.wait(lambda p: p.get("player") == M and p.get("begun") and p.get("step") == "main 1")

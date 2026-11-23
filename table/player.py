@@ -4146,7 +4146,7 @@ def _manual(cls):
             keeper = keeps_untap(p, self.battlefield)
             if keeper:                                      # "Enchanted permanent doesn't untap during its controller's untap step"
                 if p.tapped:
-                    kept.append(self.shown(p))
+                    kept.append(f"{self.shown(p)} ({keeper})")
             elif p.stun and p.tapped:                       # "if it would become untapped, remove a stun counter instead"
                 p.stun -= 1
                 stunned.append(self.shown(p))
@@ -4155,7 +4155,7 @@ def _manual(cls):
             p.sick = False
         said = [f"{self.name}, turn {self.turn}."] + gone_  # not "Claude's turn": Moira's possessive comes out "Clouds turn"
         if kept:
-            said.append(f"{' and '.join(dict.fromkeys(kept))} doesn't untap this turn (Marooned holds it).")
+            said.append(f"{'; '.join(dict.fromkeys(kept))} doesn't untap this turn.")
         if stunned:
             said.append(f"Stunned, so still tapped: {', '.join(stunned)}.")
         said += self.upkeep()
