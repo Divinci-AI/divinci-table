@@ -3312,12 +3312,15 @@ class VirtualPlayer:
 
     def aura_targets_for_page(self, c) -> list:
         """The options the hand page's Aura cast shows: for an any-board Aura every "#id name" on either board (the page
-        sends the id); for a hostile Aura the OTHER seats' face-up creatures it may be named on by name, or, when this seat
-        does not know them, the old placeholder. (2026-11-22: the placeholder's first word ("an") was once sent as `on`.)"""
+        sends the id); for a hostile Aura the OTHER seats' face-up creatures it may be named on by name (another virtual
+        seat's, or a real-deck player's announced creature), or, when this seat knows none, the old placeholder.
+        (2026-11-22: the placeholder's first word ("an") was once sent as `on`.)"""
         if "Aura" not in (c.get("subtypes") or []):
             return []
         if is_hostile_aura(c):
-            return self.hostile_targets() or ["an opponent's permanent (--on 'their card')"]
+            announced = [oc.get("name") for oc in self.opponents_cards("Creature") if oc.get("name")]
+            names = list(dict.fromkeys([*self.hostile_targets(), *announced]))
+            return names or ["an opponent's permanent (--on 'their card')"]
         if any_board_aura_kinds(c):
             kinds = any_board_aura_kinds(c)
             seen, out = set(), []
