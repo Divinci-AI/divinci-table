@@ -266,6 +266,11 @@ SHAPES = [
     ("peek-hand", re.compile(r"(?:Target opponent reveals their hand|Look at target opponent's hand)", re.I), "opp", (), True),
     # "Target player draws two cards, then discards two cards" (Wesley), "Target opponent draws a card", "Target player draws two cards"
     ("player-draw", re.compile(r"Target (player|opponent) draws (a|two|three) cards?(?: and also discards (a|two) cards?)?", re.I), "any", (), True),
+    # Tell Me What You See: "target opponent may have you draw a card. If they don't, they lose N life and you surveil M." — the offer is the
+    # OPPONENT's choice, whoever cast the spell (VirtualPlayer.opp_draw_offer; _sentences merges the two sentences with " ||else|| " so one
+    # answer settles both halves). 2026-11-22 retro: neither half had a runner, and the enter branch for "you draw a card" handed the caster
+    # the draw outright.
+    ("opp-draw-offer", re.compile(r"target opponent may have you draw (?:a|an|one) card", re.I), "opp", (), True),
     ("gy-to-library", re.compile(r"Put target ((?:[\w-]+ )?)card from your graveyard on (top|the bottom) of your library", re.I), "own", (), False),
     ("tap", re.compile(r"tap target creature an opponent controls\.?$", re.I), "opp", ("Creature",), False),
     ("tap", re.compile(r"^tap target creature\.?$", re.I), "any", ("Creature",), False),
@@ -559,6 +564,8 @@ def card_slots(card: dict, mode_text: str | None = None) -> list[dict]:
     if kind == "player-draw":
         return [{"side": "opp" if m.group(1).lower() == "opponent" else "any", "kinds": [], "players_only": True, "player_ok": True, "any_player": m.group(1).lower() == "player",
                  "optional": False, "label": f"the player who draws{' and discards' if m.group(3) else ''}"}]
+    if kind == "opp-draw-offer":                       # Tell Me What You See: a player-target, named at cast, like every other "target opponent"
+        return [{"side": "opp", "kinds": [], "players_only": True, "player_ok": True, "optional": False, "label": "the opponent who may let you draw"}]
     if kind == "exile-until":
         return [{"side": "any", "kinds": ["Artifact", "Creature"], "optional": True, "label": "exile, until a later chapter", "nontoken": bool(m.group(1))}]
     if kind == "exile-held":
@@ -1540,6 +1547,10 @@ class VirtualPlayer:
         # Vengeance Mission: "Target opponent loses 1 life. That player loses 2 life instead if there are seven or more quest counters on this enchantment."
         text = re.sub(r"Target opponent loses (\d+) life\.\s+That player loses (\d+) life instead if there are (\w+) or more quest counters on (?:this \w+|it)",
                       r"Target opponent loses \1 life, or \2 life with \3 or more quest counters", text, flags=re.I)
+        # Tell Me What You See: "target opponent may have you draw a card. If they don't, they lose N life and you surveil M.": one effect, so the
+        # OTHER player's one choice settles both halves (opp_draw_offer; the two sentences were parked one on the caster's to-do, one nowhere).
+        text = re.sub(r"[Tt]arget opponent may have you draw (a|an|one) card\.?\s+If they don't, they lose (\d+) life and you surveil (\d+)\.?",
+                      r"target opponent may have you draw \1 card ||else|| they lose \2 life and you surveil \3", text, flags=re.I)
         text = HAND_PEEKS_RX.sub(lambda m: next(w for g, w in HAND_PEEK_WORDS if m.group(g)), text)
         for raw in re.split(r"(?<=[.])\s+|\n", text):
             raw = raw.strip()
@@ -1769,6 +1780,9 @@ class VirtualPlayer:
             self.life -= int(m.group(1))
             self.out(kind="life", player=self.name, delta=-int(m.group(1)))
             return [f"I lose {m.group(1)} life."]
+        m = re.fullmatch(r"you may return (?:this \w+|it) to its owner's hand", low)
+        if m and src is not None:                          # Tell Me What You See's dilemma return: the controller's optional half (dilemma_return_offer)
+            return self.dilemma_return_offer(src)
         # ── impulse draw: exile from the top of the library, and the window in which those cards may be played ──
         m = re.fullmatch(r"(?:then )?exile (the top card|the top (two|three|four|five) cards|cards from the top) of your library( until you exile a nonland card)?"
                          r" \|\|then\|\| (until the end of your next turn, you may play (?:those cards|that card|them)|you may play (?:that card|those cards|them) this turn)\.?", low)
@@ -2220,6 +2234,11 @@ class VirtualPlayer:
             if shape[0] == "damage-opp":                    # an engine seat: the opponent (the first, at a bigger table)
                 self.out(kind="each-opponent", n=int(shape[1].group(1)), source=who, verb="deals", first_only=True)
                 return [f"{who} deals {shape[1].group(1)} to an opponent."]
+            if shape[0] == "opp-draw-offer":                # Tell Me What You See: an engine seat offers its (first) opponent, as damage-opp does
+                opps = [] if probing() else self.opponent_seats()
+                if not opps:
+                    return None
+                return self._aimed(src, shape, t, {"player": opps[0].name})
             return None
         return self._aimed(src, shape, t, aim.pop(0))
 
@@ -2383,6 +2402,12 @@ class VirtualPlayer:
             if m.group(3):                                  # "unless its controller pays {N}": theirs to answer
                 return [f"{who}: {o.name}'s {a['spell']['name']} is countered unless {o.name} pays {m.group(3)}."] + o.tax_or_counter(m.group(3), self.name)
             return o.counter_held(self.name)
+        if kind == "opp-draw-offer":                       # Tell Me What You See (2026-11-22 retro): the ONE choice on this card is the other player's
+            if probing():
+                return ["(offer)"]
+            if " ||else|| " not in (text or ""):           # no "If they don't, …" to carry: not a wording the table runs (nothing drawn, said by hand)
+                return [f"{who}: the offer with no consequence is by hand."]
+            return self.opp_draw_offer(src, a.get("player"), text)
         if "card" in a:                                    # a card in a zone, already checked legal
             c, o = a["card"], a["owner"]
             if kind == "raise":
@@ -2708,6 +2733,97 @@ class VirtualPlayer:
         self.hand.append(c)
         self.rng.shuffle(self.library)
         return [f"{self.name} searches their library, reveals {c['name']}, puts it into their hand, and shuffles."]
+
+    # ── Tell Me What You See (2026-11-22 retro): "target opponent may have you draw a card ||else|| they lose 4 life and you surveil 1." ──
+    # The ONE choice on this card is the OTHER player's, whoever cast the spell; the sentence before this had no runner at all, so it went to
+    # the caster's to-do (and the enter branch for "you draw a card" handed the caster the draw outright), and the named opponent was never
+    # asked: at the table the caster said the draw in chat and the judge applied it by hand.
+
+    def opp_draw_offer(self, src: Perm | None, opp_name: str, sentence: str) -> list[str]:
+        """The offer of Tell Me What You See, on THIS seat (the enchantment's controller). `opp_name` is the target, named at cast like any
+        other "target opponent". A driven opponent (a person's key, or the AI's own) is asked through the same yes/no option question
+        "pay, or it is countered" parks on its page: its pending list, its answer through /api/brain/choose. An opponent nobody drives decides
+        by its own policy (tmwys_wants_draw), at once — the first opponent at a bigger table, as "deals N to target opponent" does. Either way
+        the caster's surveillance parks on the caster (its page shows the cards, as any engine-parked surveil does), and the refused life goes
+        through the engine's own life path (the `life` event; a total of 0 or less is a lost game)."""
+        who = self._subject(src)
+        if probing():
+            return ["(offer)"]
+        em = re.search(r"\|\|else\|\| they lose (\d+) life and you surveil (\d+)", sentence or "", re.I)
+        lose_n, sur_n = (int(em.group(1)), int(em.group(2))) if em else (4, 1)
+        name = src.name if src is not None else (self.__dict__.get("spell_name") or "")
+        opp = next((o for o in self.opponent_seats() if o.name == opp_name), None)
+        if opp is None:
+            return [f"{who}: {opp_name or 'the opponent'} isn't a seat the engine can ask: settle the offer by hand."]
+        question = f"{self.name}'s {name}: may you let {self.name} draw a card? If you don't, you lose {lose_n} life and they surveil {sur_n}."
+        opts = [{"label": f"Let {self.name} draw a card", "do": {"kind": "call", "method": "tmwys_allow", "args": [self.name, lose_n]}},
+                {"label": f"Don't: you lose {lose_n} life, and {self.name} surveils {sur_n}",
+                 "do": {"kind": "call", "method": "tmwys_decline", "args": [self.name, lose_n, sur_n, name]}}]
+        if not opp.__dict__.get("asks"):
+            take = opp.tmwys_wants_draw(lose_n)            # an opponent nobody drives: its own policy, now
+            for x in (opp.tmwys_allow(self.name, lose_n) if take else opp.tmwys_decline(self.name, lose_n, sur_n, name)):
+                opp.out(kind="say", text=x)                # the answer is the opponent's: its own voice on the table
+            return [f"{who}: {opp_name} has answered."]
+        for x in opp.ask_option(None, question, opts, label=f"let {self.name} draw, or lose {lose_n} life", then={"source": name}):
+            opp.out(kind="say", text=x)                    # "I'm choosing.", in the opponent's own voice
+        return [f"{who}: {opp_name} is choosing."]
+
+    def tmwys_wants_draw(self, lose_n: int = 4) -> bool:
+        """Tell Me What You See's opponent, nobody driving it (a seat the engine runs), decides BY ITS OWN POLICY: it would rather give a
+        card than pay 4 life. It pays to refuse only on a total that is very high — at least 4× what refusing costs (16 at the default) —
+        where the refusal still leaves it holding 3× the loss it paid for, and denying one draw is worth that much cushion. Below that:
+        allow the draw. (The same judgment in the option order: "Let them draw" is listed first, so a table's generic reader — the bot that
+        pilots an AI seat — takes the policy's default when it answers.)"""
+        return self.life < lose_n * 4
+
+    def tmwys_allow(self, caster: str, lose_n: int = 4) -> list[str]:
+        """The option's call on the ANSWERING seat: I let the caster draw a card, and lose nothing. The draw is the caster's own (a "you
+        draw" effect of ITS card); the line names both, as the table heard the decision."""
+        c = next((vp for vp in self.opponent_seats() if vp.name == caster), None)
+        if c is None:
+            return [f"{self.name} lets {caster} draw a card (the caster isn't on the engine: mark the draw by hand)."]
+        c.draw(1)
+        return [f"{self.name} lets {caster} draw a card."]
+
+    def tmwys_decline(self, caster: str, lose_n: int = 4, sur_n: int = 1, by: str = "") -> list[str]:
+        """The option's call on the ANSWERING seat: it refuses — its OWN {lose_n} life, through the engine (the `life` event, one writer
+        per total, and 0 or less is a lost game); the caster's surveillance parks on the caster the way any engine-run surveil does."""
+        self.life -= int(lose_n)
+        self.out(kind="life", player=self.name, delta=-int(lose_n), by=by or "Tell Me What You See")
+        c = next((vp for vp in self.opponent_seats() if vp.name == caster), None)
+        if c is None:
+            return [f"{self.name} refuses, loses {lose_n} life, and {caster} surveils {sur_n} (mark the look by hand)."]
+        c.__dict__["pending_surveil"] = c.__dict__.get("pending_surveil", 0) + int(sur_n)
+        return [f"{self.name} refuses, and loses {lose_n} life; {caster} surveils {sur_n}."]
+
+    def dilemma_return_offer(self, src: Perm) -> list[str]:
+        """"Whenever you face a dilemma, you may return this enchantment to its owner's hand." (Tell Me What You See): the DILEMMA HOOK's
+        optional half (2026-11-22 retro: face_dilemma had no runner for this sentence and the table parked it "By hand" on the controller's
+        to-do). The controller may take it at no cost, to its OWNER's hand (a stolen one goes back to its owner, as any move to hand does).
+        A driven seat answers from its hand page (the same yes/no option question the table parks elsewhere), where the return is listed
+        first — the engine's own default, so a generic reader takes the seat's own policy; an engine seat takes it without asking, for the
+        same reason."""
+        if probing():
+            return ["(return)"]
+        if src is None or src not in self.battlefield:
+            return ["It has already left the battlefield."]
+        if self.__dict__.get("asks"):
+            # (ask_option's own line goes out on this seat's outbox, so face_dilemma's "Tell Me What You See:" prefix isn't said twice;
+            # the item names the enchantment either way)
+            for x in self.ask_option(None, f"{src.name}: may you return it to your hand?",
+                                     [{"label": f"Return {src.name} to my hand", "do": {"kind": "call", "method": "dilemma_return", "args": [src.id]}},
+                                      {"label": "Keep it on the battlefield", "do": {"kind": "note", "text": f"I keep {src.name}."}}],
+                                     label="return it to your hand?", then={"source": src.name}):
+                self.out(kind="say", text=x)
+            return []
+        return self.dilemma_return(src.id)
+
+    def dilemma_return(self, perm_id: int) -> list[str]:
+        """The option's call: this seat takes one of its own permanents to its hand at no cost (Tell Me What You See's dilemma return)."""
+        p = next((q for q in self.battlefield if q.id == perm_id), None)
+        if p is None:
+            return ["It has already left the battlefield."]
+        return self.move(f"#{p.id}", "hand")
 
     def tuck_own(self, perm_id: int, where: str) -> list[str]:
         """Guidance Failure: this seat's own permanent goes on the top or the bottom of its library, as it chose."""
@@ -3750,7 +3866,8 @@ class VirtualPlayer:
                         aim = [{"perm": best, "owner": self}]
                         said.append(f"(No target named: {self.shown(best)}, my biggest creature.)")
             gain_ = aimed and effect_shape(line)[0] == "gain-control"          # (an engine seat takes its own: _gain_control_effect)
-            if self.can_run(line) and (aim or not aimed or self.__dict__.get("asks") or gain_):
+            opp_offer = aimed and effect_shape(line)[0] == "opp-draw-offer"    # Tell Me What You See: an engine seat offers its (first) opponent
+            if self.can_run(line) and (aim or not aimed or self.__dict__.get("asks") or gain_ or opp_offer):
                 done, left = self.run_effects(p, line, aim=list(aim))
                 said += done
                 for x in left:
@@ -3763,7 +3880,9 @@ class VirtualPlayer:
             n = self.count_each(m.group(1), p, p)
             self.draw(n)
             said.append(f"I draw {n} card{'s' if n != 1 else ''}.")
-        elif re.search(r"\byou draw a card\b", clause):                     # Ox Drover
+        elif re.search(r"\byou draw a card\b", clause) and not re.search(r"target opponent may have you draw", clause, re.I):
+            # Ox Drover. The "not" keeps Tell Me What You See's offer out: 2026-11-22 retro, before the offer had a runner this branch handed the
+            # CASTER the draw outright (the card says the OPPONENT decides, "may have you draw"): the draw only ever came from the offer's runner.
             handled = True
             self.draw()
             said.append("I draw a card.")
