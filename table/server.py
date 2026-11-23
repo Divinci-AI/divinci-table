@@ -674,8 +674,10 @@ def legal_actions(sn: str) -> dict:
                         seen_.add(("", oc["name"]))
                         add("cast", {"name": n, "on": oc["name"], **extra}, f"put it on {oc['name']} (announced by another player)")
             else:
-                for x in v.aura_targets(c):
-                    add("cast", {"name": n, "on": f"#{x.id}", **extra}, f"enchant your {v.shown(x)}")
+                for x in v.aura_targets(c):                 # any-board Auras (Marooned) may name an opponent's permanent too
+                    o_ = v if x in v.battlefield else next((o for o in v.opponent_seats() if x in o.battlefield), None)
+                    who_ = "your" if o_ is v else (f"{o_.name}'s" if o_ else "another seat's")
+                    add("cast", {"name": n, "on": f"#{x.id}", **extra}, f"enchant {who_} {v.shown(x)}")
             return
         add("cast", {"name": n, **extra}, "modal: pick mode 1..n" if modal(c) else "you can pay for it")
 
