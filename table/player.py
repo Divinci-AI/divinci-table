@@ -108,6 +108,7 @@ def mana_amount(card: dict) -> int:
 STATION_KEYWORDS = ("Flying", "Vigilance", "Trample", "Haste", "First strike", "Double strike", "Deathtouch", "Lifelink",
                     "Reach", "Menace", "Hexproof", "Indestructible", "Ward")
 EVERY_KEYWORD = STATION_KEYWORDS + ("Defender", "Flash")
+AURA_PERMA_KINDS = ("Creature", "Artifact", "Enchantment", "Land")   # what an "Enchant X or Y" Aura may name, by kind
 
 
 def printed_keywords(card: dict) -> list[str]:
@@ -2547,6 +2548,10 @@ class VirtualPlayer:
         if kind == "fight":                                # two targets, each hits the other
             return [f"{owner.shown(p)} has nothing to fight."]
         if kind == "bounce":
+            beam_block = next((a.name for a in owner.battlefield if a.attached_to == p.id
+                               and "can't be beamed up" in (a.card.get("text") or "")), None)
+            if beam_block:                                  # retro 2026-11-22, Marooned: "and can't be beamed up"
+                return [f"{name} can't be beamed up: {beam_block} is attached."]
             owner.move(f"#{p.id}", "hand")
             self.note_other(owner, f"{who} returns your {name} to your hand.")
             return [f"{name} returns to its owner's hand."]
@@ -3284,9 +3289,13 @@ class VirtualPlayer:
         return out
 
     def aura_targets(self, c):
-        """Its own permanents this Aura can enchant, from the card's own 'Enchant …' line."""
+        """Its own permanents this Aura can enchant, from the card's own 'Enchant …' line (Perms, for the cast path). An
+        Aura whose kinds come from ANY board (Marooned's "Enchant artifact or creature") also lists the other seats'
+        matching permanents: Perm ids are table-wide, and 'can't enchant' below says so when the name is not here."""
         m = re.search(r"^Enchant ([^\n(]+)", c.get("text") or "", re.M)
         what = (m.group(1).strip().lower() if m else "creature")
+        if any_board_aura_kinds(c):
+            return [p for b in self.aura_boards() for p in b if any(p.is_(k) for k in any_board_aura_kinds(c))]
         if what.startswith("creature"):
             return self.creatures()
         if what in ("land", "forest", "plains", "island", "swamp", "mountain"):
@@ -3296,6 +3305,47 @@ class VirtualPlayer:
             kind = what.split()[0].capitalize()
             return [p for p in self.battlefield if kind == "Permanent" or p.is_(kind)]
         return []                 # enchant player / opponent etc.: not modelled, so not cast
+
+    def aura_boards(self) -> list:
+        """Its own battlefield first, then each opponent's (what an any-board Aura's kinds may be taken from)."""
+        return [self.battlefield, *[o.battlefield for o in self.opponent_seats()]]
+
+    def aura_targets_for_page(self, c) -> list:
+        """The options the hand page's Aura cast shows: for an any-board Aura every "#id name" on either board (the page
+        sends the id); for a hostile Aura the OTHER seats' face-up creatures it may be named on by name, or, when this seat
+        does not know them, the old placeholder. (2026-11-22: the placeholder's first word ("an") was once sent as `on`.)"""
+        if "Aura" not in (c.get("subtypes") or []):
+            return []
+        if is_hostile_aura(c):
+            return self.hostile_targets() or ["an opponent's permanent (--on 'their card')"]
+        if any_board_aura_kinds(c):
+            kinds = any_board_aura_kinds(c)
+            seen, out = set(), []
+            for x in [p for b in self.aura_boards() for p in b if any(p.is_(k) for k in kinds)]:
+                if x.id in seen:
+                    continue
+                seen.add(x.id)
+                o = self if x in self.battlefield else self.target_owner(x)
+                out.append(f"#{x.id} {x.name}" + ("" if o is self else f" ({o.name}'s)"))
+            return out
+        return [f"#{t.id} {t.name}" for t in self.aura_targets(c)]
+
+    def perm_any_board(self, ref):
+        """A permanent by '#id' (or the number alone) or by name, on THIS battlefield or an opponent's (Marooned may enchant
+        an opponent's artifact or creature). The same words as perm(), over more boards."""
+        r0 = str(ref).strip()
+        if r0.lstrip("#").isdigit():
+            n = int(r0.lstrip("#"))
+            for b in self.aura_boards():
+                p = next((x for x in b if x.id == n), None)
+                if p:
+                    return p
+            raise IllegalAction(f"no permanent '{r0}' (name it, or give its number: #5 or 5)")
+        for b in self.aura_boards():
+            p = _match(r0, b, lambda x: x.name)
+            if p:
+                return p
+        raise IllegalAction(f"no permanent '{r0}' on any battlefield (name it, or give its number: #5 or 5)")
 
     def best_land(self):
         """Code picks the land: one that adds a colour it lacks, else any untapped-entering one."""
@@ -3414,25 +3464,51 @@ class VirtualPlayer:
             p = Perm(c, sick="Haste" not in printed_keywords(c))
             if is_hostile_aura(c):
                 target = choose_target(c, None)          # None: pick among the OTHER players' cards
+                # retro 2026-11-22: on a real target the hostile Aura is the table's public record of what it did, as
+                # before. What it named is gone by resolution (it died during the hold window, or the cast named a word
+                # that was never a creature): the card must not become "on" nothing, so it fizzles to the graveyard.
+                try:
+                    their_ = self.perm_any_board(target) if isinstance(target, str) else target
+                except IllegalAction:
+                    their_ = None
+                if their_ is None or not (their_.is_("Creature") or their_.face_down):
+                    self.graveyard.append(c)
+                    return said + triggered + [f"{c['name']} can't enchant anything (what it named is not a creature on any battlefield): "
+                                               f"it fizzles to the graveyard."]
                 self.on_their_cards.append(f"{c['name']} on {target}")
                 # still an Aura it controls entering: Tanglespan, constellation (not Siona: not its creature)
                 return said + triggered + [f"It enchants {target}.", _short_text(c)] + self.on_enchantment_enters(p)
             if "Aura" in (c.get("subtypes") or []):
-                target = choose_target(c, self.aura_targets(c))
+                try:
+                    target = choose_target(c, self.aura_targets(c))
+                except IllegalAction:
+                    target = None                        # what it named is not on any battlefield any more (the hold window)
+                if target is None or not self.aura_target_ok(target, c):
+                    self.graveyard.append(c)
+                    return said + triggered + [f"{c['name']} can't enchant anything it may still take (current types): it fizzles to the graveyard."]
+                owner = self.target_owner(target)
+                said = [f"I cast {c['name']} on {self.shown(target)}" + (f" ({owner.name}'s)." if owner is not self else ".")]
                 p.attached_to = target.id
                 if "choose a color" in (c.get("text") or "").lower():
                     p.chosen = getattr(self, "next_color", None) or self.missing_color()
                     self.next_color = None
-                said = [f"I cast {c['name']} on {self.shown(target)}."]      # one sentence, not two
-            said += triggered
-            if p.is_("Planeswalker"):
-                try:
-                    p.counters = int(c.get("loyalty") or 0)           # loyalty lives on the counters
-                except ValueError:
-                    pass
-            self.battlefield.append(p)
+                # An Aura cast on ANOTHER seat's permanent (Marooned) sits on that permanent's own battlefield, with `owner`
+                # pointing back at the seat that cast it: when it moves, or the enchanted permanent leaves, it goes to that
+                # seat's zones (move handles both); the untap and Beam-me-up checks read the controller's own board.
+                (owner.battlefield if owner is not self else self.battlefield).append(p)
+                if owner is not self:
+                    p.owner = self
+                said += triggered
+            else:
+                said += triggered
+                if p.is_("Planeswalker"):
+                    try:
+                        p.counters = int(c.get("loyalty") or 0)           # loyalty lives on the counters
+                    except ValueError:
+                        pass
+                self.battlefield.append(p)
+                said += self.creature_entered(p)
             self.last_cast["perm"] = p.id
-            said += self.creature_entered(p)
             self.__dict__["etb_aim"] = list(aim or [])          # what the player aimed its enters trigger at
             said += self.enter_effects(p, choose_target)
             self.__dict__["etb_aim"] = []
@@ -3447,13 +3523,23 @@ class VirtualPlayer:
                 said += self.enter_effects(q, choose_target)
         return said
 
+    def aura_target_ok(self, target: Perm, c: dict) -> bool:
+        """May this Aura still enchant `target` at RESOLUTION, with the permanent's CURRENT types (the same list the cast
+        checked: a Spacecraft below its station threshold stopped being a creature — the same check removal spells got)?"""
+        return target in self.aura_targets(c)
+
+    def target_owner(self, target: Perm) -> "VirtualPlayer":
+        """The seat whose battlefield holds `target` (any-board Auras may enchant another seat's permanent)."""
+        return next((o for o in self.opponent_seats() if target in o.battlefield), self)
+
     def _choosers(self, c, on=None, role_on=None, modes=None):
         """(choose_target, choose_modes) for a cast of card c, from what the caster named: what an Aura or Role goes on, which modes."""
         def choose_target(card, creatures):
             if creatures is None:
                 return on
             if card is c and on:
-                return self.perm(on)
+                # a Marooned (any-board Aura) may name an opponent's permanent: by id or name, on either board
+                return self.perm_any_board(on) if any_board_aura_kinds(c) else self.perm(on)
             if role_on:
                 t = self.perm(role_on)
                 if t in creatures:
@@ -3640,6 +3726,13 @@ class VirtualPlayer:
             said.append(f"I create {nf.group(1)}, attached to {self.shown(p)}.")
             handled = True
             clause = ""
+        # An Aura's own "you may pay {N}. If you do, tap enchanted permanent" (retro 2026-11-22, Marooned): a driven seat
+        # is asked now, and its answer (the option) taps the enchanted permanent; an engine seat pays when it can, else skips.
+        opt_tap = re.search(r"When this Aura enters, you may pay (\{[^}]+\})\. If you do, tap enchanted permanent", text)
+        if opt_tap and p.attached_to is not None:
+            handled = True
+            clause = ""
+            said += self.aura_enter_pay_tap(p, opt_tap.group(1))
         # The sentences the shared engine knows: the whole line of the trigger, not only up to its first full stop.
         if etb and not todo_clause and not handled and clause and not re.search(r"create (a|two|three) (\d+)/(\d+) ([\w ,]+?) creature tokens?", clause, re.I):
             line = text[etb.start(1):].split("\n")[0]
@@ -3687,6 +3780,54 @@ class VirtualPlayer:
                     self.todo.append(f"{g.name}: choose a Role for {p.name} — tablectl role \"{p.name}\" "
                                      f"Royal|Sorcerer|Monster")
         return said
+
+    def aura_enter_pay_tap(self, p: Perm, cost: str) -> list[str]:
+        """"When this Aura enters, you may pay {N}. If you do, tap enchanted permanent." (Marooned, retro 2026-11-22): a
+        driven seat (a person's hand page, or a bot) is asked, and its answer may pay later; an engine seat pays with the
+        mana it has at that moment, else skips. The Aura itself always stays attached and always holds the untap clause."""
+        if probing():
+            return []
+        target = self.perm_by_id_any_board(p.attached_to)
+        if target is None or not any(a is p for b in self.aura_boards() for a in b):
+            return [f"The permanent {p.name} enchanted has already left the battlefield."]
+        if self.__dict__.get("asks"):
+            return self.ask_option(p, f"When this Aura enters, you may pay {cost}. If you do, tap enchanted permanent.",
+                                   [{"label": f"Pay {cost} and tap it", "do": {"kind": "call", "method": "aura_pay_tap",
+                                                                              "args": [cost, p.id, target.id]}},
+                                    {"label": f"Don't pay {cost}", "do": {"kind": "note", "text": f"I don't pay {cost}"}}],
+                                   label=f"you may pay {cost}", optional=True)
+        pay = self.plan_payment(cost)
+        if pay is None:
+            return [f"I can't pay {cost}: I leave {self.shown(target)} as it is."]
+        self.spend(pay)
+        target.tapped = True
+        return [f"I pay {cost} and tap {self.shown(target)}."]
+
+    def aura_pay_tap(self, cost: str, aura_id: int, target_id: int) -> list[str]:
+        """The answer to `aura_enter_pay_tap`'s question: the {N} is spent and the enchanted permanent is tapped. The ids
+        are plain data (the question may be answered after a snapshot). If the Aura or its permanent has left, nothing."""
+        if probing():
+            return []
+        pay = self.plan_payment(cost)
+        aura, target = self.perm_by_id_any_board(aura_id), self.perm_by_id_any_board(target_id)
+        if pay is None:
+            return [f"I couldn't pay {cost}: I leave it as it is."]
+        if aura is None:
+            return ["The Aura has already left the battlefield."]
+        if target is None or aura.attached_to != target.id:
+            return [f"The permanent {aura.name} enchanted has already left the battlefield."]
+        self.spend(pay)
+        target.tapped = True
+        return [f"I pay {cost} and tap {self.shown(target)}."]
+
+    def perm_by_id_any_board(self, pid: int):
+        """A permanent by its id on this battlefield or an opponent's. None when it has left. (The perm_any_board form
+        raises; some callers want to find out rather than refuse.)"""
+        for b in self.aura_boards():
+            p = next((x for x in b if x.id == pid), None)
+            if p:
+                return p
+        return None
 
     def add_role(self, target: Perm, kind: str) -> list[str]:
         """A Role token on one of its creatures. A creature keeps only one of your Roles. A Role is an
@@ -3814,12 +3955,37 @@ class VirtualPlayer:
         return [c["name"] for c in self.hand] + [p.name for p in self.battlefield if p.face_down]
 
 
-def is_hostile_aura(c) -> bool:
-    """An Aura meant for an OPPONENT's creature (Kenrith's Transformation and friends)."""
+def any_board_aura_kinds(c) -> tuple[str, ...] | None:
+    """The kinds of permanent an Aura's own "Enchant …" line takes from ANY seat's board ("Enchant artifact or creature",
+    retro 2026-11-22: Marooned), or None. Two kinds or more, each a permanent kind: an Aura that names one kind ("Enchant
+    creature") stays the engine's ordinary own-board Aura, and an "enchant player" line is not modelled at all."""
     if "Aura" not in (c.get("subtypes") or []):
+        return None
+    m = re.match(r"^Enchant ([A-Za-z]+(?: or [A-Za-z]+)+)\b", (c.get("text") or "").strip(), re.I)
+    if not m:
+        return None
+    kinds = tuple(w.capitalize() for w in re.split(r"\s+or\s+", m.group(1)))
+    return tuple(dict.fromkeys(kinds)) if len(kinds) >= 2 and all(k in AURA_PERMA_KINDS for k in kinds) else None
+
+
+def is_hostile_aura(c) -> bool:
+    """An Aura meant for an OPPONENT's creature (Kenrith's Transformation and friends). Marooned is not one: its
+    "Enchant artifact or creature" takes its target from any board, and its "doesn't untap" is its own effect, not
+    the takeover the rest of this heuristic looks for."""
+    if "Aura" not in (c.get("subtypes") or []):
+        return False
+    if any_board_aura_kinds(c):
         return False
     t = (c.get("text") or "").lower()
     return bool(re.search(r"loses all abilities|is an? [\w ]*\d+/\d+|can't attack|can't block|doesn't untap", t))
+
+
+def keeps_untap(p: Perm, board: list) -> str | None:
+    """The Aura on `board` attached to p whose text forbids the untap ("Marooned: Enchanted permanent doesn't untap
+    during its controller's untap step"), or None. A Marooned sits on the enchanted permanent's own battlefield
+    (any_board Aura), so the controller's own board has whatever holds it."""
+    return next((a.name for a in board if a.attached_to == p.id
+                 and "doesn't untap during its controller's untap step" in (a.card.get("text") or "")), None)
 
 
 def is_board_wipe(c) -> bool:
@@ -3972,14 +4138,21 @@ def _manual(cls):
         self.land_played = False
         gone_ = self.impulse_expire()                      # (only what an end of turn the table never told this seat about left open)
         stunned = []
+        kept = []
         for p in self.battlefield:
-            if p.stun and p.tapped:                         # "if it would become untapped, remove a stun counter instead"
+            keeper = keeps_untap(p, self.battlefield)
+            if keeper:                                      # "Enchanted permanent doesn't untap during its controller's untap step"
+                if p.tapped:
+                    kept.append(self.shown(p))
+            elif p.stun and p.tapped:                       # "if it would become untapped, remove a stun counter instead"
                 p.stun -= 1
                 stunned.append(self.shown(p))
             else:
                 p.tapped = False
             p.sick = False
         said = [f"{self.name}, turn {self.turn}."] + gone_  # not "Claude's turn": Moira's possessive comes out "Clouds turn"
+        if kept:
+            said.append(f"{' and '.join(dict.fromkeys(kept))} doesn't untap this turn (Marooned holds it).")
         if stunned:
             said.append(f"Stunned, so still tapped: {', '.join(stunned)}.")
         said += self.upkeep()
@@ -4141,11 +4314,27 @@ def _manual(cls):
             if not on:
                 raise IllegalAction(f"{c['name']} is an Aura: say what it enchants with --on "
                                     f"(legal: {[f'#{p.id} {p.name}' for p in self.aura_targets(c)]})")
-            target = self.perm(on)
+            target = self.perm_any_board(on) if any_board_aura_kinds(c) else self.perm(on)
             if target not in self.aura_targets(c):
-                raise IllegalAction(f"{c['name']} can't enchant {target.name}")
+                # retro 2026-11-22: with CURRENT types (a Spacecraft is an Aura-legal creature only once it is stationed)
+                raise IllegalAction(f"{c['name']} can't enchant {self.shown(target)}: it isn't "
+                                    f"{'/'.join(k.lower() for k in (any_board_aura_kinds(c) or ['creature']))} now")
         if aura and is_hostile_aura(c) and not on:
             raise IllegalAction(f"{c['name']} goes on an opponent's permanent: name it with --on")
+        if aura and is_hostile_aura(c) and on:
+            # retro 2026-11-22 (Marooned vanished): the hand page casts a hostile Aura with the FIRST WORD of its
+            # placeholder option ("an"), and nothing here checked that what was named is a real creature — so the card left
+            # the hand, the sentence read "It enchants an.", and the Aura entered nowhere. Nothing leaves the hand unless
+            # the thing it goes on exists: refused here, before anything is paid.
+            try:
+                their_ = self.perm_any_board(on)
+            except IllegalAction:
+                their_ = None
+            if their_ is None or not (their_.is_("Creature") or their_.face_down):
+                legal = [f"#{q.id} {q.name}" + (f" ({self.name}'s)" if q in self.battlefield else "")
+                         for o in self.opponent_seats() for q in o.battlefield if (q.is_("Creature") or q.face_down)]
+                raise IllegalAction(f"{c['name']} can't resolve yet: '{on}' is not a permanent it can enchant. Nothing was paid, and it stays in your hand."
+                                    + (f" Legal: {', '.join(legal[:8])}" if legal else " No other seat has a face-up creature right now."))
 
         if role_on:
             self.perm(role_on)                             # R18: a Role aimed at something that isn't there is refused BEFORE anything is paid or lands
@@ -5602,8 +5791,7 @@ def brain_view(p: VirtualPlayer) -> dict:
                              or k[0] == "mana" and p.plan_payment((c.get("manaCost") or "") + k[1], -p.auto_discount(c)) is not None})(kicker_of(c)) if kicker_of(c) else None,
                   "shock_land": bool(re.search(r"As this land enters, you may pay \d+ life", c.get("text") or "")),
                   # for Auras: exactly where it may go ("#id name"), or "an opponent's permanent"
-                  "aura_targets": (["an opponent's permanent (--on 'their card')"] if is_hostile_aura(c) else
-                                   [f"#{t.id} {t.name}" for t in p.aura_targets(c)])
+                  "aura_targets": p.aura_targets_for_page(c)
                   if "Aura" in (c.get("subtypes") or []) else None} for c in p.hand],
         "commander_card": None if p.commander is None else
             {"name": p.commander["name"], "cost": p.commander["manaCost"], "text": p.commander["text"],
@@ -5635,7 +5823,7 @@ def brain_view(p: VirtualPlayer) -> dict:
                             "castable_now": c["name"] in xcast, "land": "Land" in c["types"], "until": p.impulse_window(e), "by": e.get("by") or "",
                             "slots": (None if modal_options(c) and ("Instant" in c["types"] or "Sorcery" in c["types"]) else card_slots(c)) or None,
                             "mode_slots": ([card_slots(c, m_) for m_ in (modal_options(c) or (0, []))[1]] if modal_options(c) and ("Instant" in c["types"] or "Sorcery" in c["types"]) else None),
-                            "aura_targets": (["an opponent's permanent (--on 'their card')"] if is_hostile_aura(c) else [f"#{t.id} {t.name}" for t in p.aura_targets(c)])
+                            "aura_targets": p.aura_targets_for_page(c)
                             if "Aura" in (c.get("subtypes") or []) else None}
                            for e in p.impulse_zone() for c in [e["card"]]],
         "floating_mana": [f.card["mana"] for f in p.floating()],

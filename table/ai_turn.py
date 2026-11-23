@@ -42,8 +42,10 @@ def take_turn(p: VirtualPlayer, humans: list[dict], public_board: list[str]) -> 
     p.turn += 1
     p.land_played = False
     for perm in p.battlefield:
-        perm.tapped = False
+        kept = __import__("player").keeps_untap(perm, p.battlefield)   # Marooned: "Enchanted permanent doesn't untap during its controller's untap step"
         perm.sick = False
+        if not kept:
+            perm.tapped = False
     before = len(p.hand)
     p.draw()
     said.append(f"{p.name}, turn {p.turn}." if len(p.hand) > before

@@ -123,6 +123,12 @@ def classify_line(card: dict, line: str, lines: list[str], i: int) -> tuple[str,
         return ("Aura: attach", "handled")
     if re.match(r"Enchanted creature gets ", l_):
         return ("Aura: stats", "handled")
+    # Marooned (retro 2026-11-22): the whole line is the engine's: the optional {N} is the hand page's question, the tap is
+    # its answer (or an engine seat pays what it can), and the untap clause is read in the untap step while the Aura stays.
+    if re.match(r"When this Aura enters, you may pay (\{[^}]+\})\. If you do, tap enchanted permanent\.", l_):
+        return ("Aura: optional pay to tap", "handled")
+    if re.match(r"Enchanted permanent doesn't untap during its controller's untap step and can't be beamed up\.", l_):
+        return ("Aura: stays attached, no untap, can't be beamed up", "handled")
     if re.match(r"Beam me up", l_):
         return ("Beam me up", "handled")
     if re.search(r"landcycling", l_):
