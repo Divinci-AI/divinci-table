@@ -489,10 +489,15 @@ def counter_kinds():
         c, d = t.call("POST", "/api/brain/counter", {"seat": M, "ref": f"#{sm}", "n": 1, "kind": "banana"})
         check(c == 400 and "unknown counter kind" in str(d.get("error")), "an unknown kind is refused (not filed as a +1/+1)", (c, d))
         for n in (100, -100, 1000):
+            c0 = t.perm(M, "Tal Shiar Operative")["counters"]
             c, d = t.call("POST", "/api/brain/counter", {"seat": M, "ref": f"#{op}", "n": n})
-            check(c == 400 and t.perm(M, "Tal Shiar Operative")["counters"] == 0, f"n={n}: refused (|n| > 99), nothing changes", (c, d.get("error")))
+            check(c == 400 and t.perm(M, "Tal Shiar Operative")["counters"] == c0,
+                  f"n={n}: refused (|n| > 99), nothing changes", (c, d.get("error"), c0))
+        c0 = t.perm(M, "Tal Shiar Operative")["counters"]
         c, d = t.call("POST", "/api/brain/counter", {"seat": M, "ref": f"#{op}", "n": 99})
-        check(c == 200 and t.perm(M, "Tal Shiar Operative")["counters"] == 99, "n=99 is the most at once", (c, d.get("error")))
+        check(c == 200 and t.perm(M, "Tal Shiar Operative")["counters"] == c0 + 99,
+              "n=99 is the most at once", (c, d.get("error"), c0))   # (retro 2026-11-22: the base is what the board is: the set-up put
+                                                                     # above already fired Support Mission's +1/+1, as every other route now does)
         c, d = t.call("POST", "/api/brain/counter", {"seat": M, "ref": f"#{op}", "n": -99})
         c, d = t.call("POST", "/api/brain/counter", {"seat": M, "ref": f"#{op}", "n": -3})
         check(c == 200 and t.perm(M, "Tal Shiar Operative")["counters"] == 0 and t.perm(M, "Tal Shiar Operative")["pt"] == "2/2",

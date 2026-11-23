@@ -240,6 +240,8 @@ def classify_line(card: dict, line: str, lines: list[str], i: int) -> tuple[str,
         return ("beginning-of-step trigger", _partial(eff, short, False))
     if re.match(r"Whenever you (gain life|draw a card), put a \+1/\+1 counter on", l_) or re.match(r"Whenever a player casts a noncreature spell, put a \+1/\+1", l_):
         return ("life, draw or cast trigger", "handled")
+    if player.QUEST_TRIGGER.fullmatch(l_):      # Support Mission: the runner answers it at every entry of a creature you control (player.creature_entered)
+        return ("quest counters: creature enters", "handled")
     if re.search(r"Other creatures you control enter with an additional \+1/\+1 counter|Spacecraft you control enter with two additional charge|Whenever another creature you control enters, it gets \+1/\+1|Whenever a creature you control enters, you gain 1 life|If you would draw a card, draw two", l_):
         return ("enters/draw replacement", "handled")
     m = re.match(r"Whenever (?:a card|one or more cards) leaves? your graveyard, (.+?)(?: This ability triggers only once each turn\.)?$", l_)

@@ -415,6 +415,15 @@ DIED_THIS_TURN = [False]                    # "if a creature died this turn" (Pl
 DEATH_TICK = [1]                            # moves on each turn: "this ability triggers only once each turn"
 MANUAL_ZONES = ("hand", "battlefield", "graveyard", "exile", "library-top", "library-bottom")      # a person's manual moves (T10)
 COUNTER_KINDS = {"+1/+1": "counters", "charge": "charge", "quest": "quest", "lore": "lore", "stun": "stun", "promotion": "promo", "loyalty": "counters"}
+# (retro 2026-11-22, Support Mission) Its trigger — the one creature-enter trigger the runner answers BY ITSELF, in creature_entered:
+# a quest counter on the enchantment, one +1/+1 (or two, from its threshold on) on the creature that entered. read twice by the same regex:
+# by the runner and by enter_todo, so a runner and its by-hand note can never disagree.
+QUEST_TRIGGER = re.compile(r"Whenever a creature you control enters, put a quest counter on this \w+\. Put a \+1/\+1 counter on that creature\. "
+                           r"If this \w+ has (\w+) or more quest counters on it, instead put two \+1/\+1 counters on that creature\.?")
+# …the same trigger as _sentences folds it (one sentence, not three), for the resolver and everything that asks whether the table can carry it out.
+QUEST_FOLDED = re.compile(r"Whenever a creature you control enters, put a quest counter on this \w+, (?:put a \+1/\+1 counter on that creature, and )?"
+                          r"if this \w+ has \w+ or more quest counters on it, instead put two \+1/\+1 counters on that creature\.?", re.I)
+
 OPPONENTS = [None]                          # the server sets this: a callable(seat name) -> the VirtualPlayers of that seat's opponents still in the game
 FOE_CREATURES = [None]                      # the server sets this: a callable(seat name) -> names of the face-up creatures the OTHER seats control (see hostile_targets)
 DEATH_HOOK = [None]                         # the server sets this: a creature died on some seat, and every seat's "whenever a creature dies" hears it
@@ -1167,8 +1176,9 @@ class VirtualPlayer:
         return said
 
     def spacecraft_entered(self, p: Perm) -> list[str]:
-        """T13: "Spacecraft you control enter with two additional charge counters" (Zefram Cochrane), for a Spacecraft that came in any way the
-        table runs (put, search), not only cast. (Cast and the other ways already go through creature_entered, which does the same.)"""
+        """T13: "Spacecraft you control enter with two additional charge counters" (Zefram Cochrane). Kept for its own shape, but the entry
+        routes no longer call it: creature_entered runs this trigger too (retro 2026-11-22: it now fires on every route and carries the seat's
+        other "… you control enters" triggers, and a put used to call the two in a way that would double the charge)."""
         said = []
         if "Spacecraft" not in (p.card.get("subtypes") or []):
             return said
@@ -1179,7 +1189,10 @@ class VirtualPlayer:
         return said
 
     def creature_entered(self, p: Perm) -> list[str]:
-        """A creature of this seat's has just entered: "enters with an additional counter" (Deanna Troi), Zefram's charge on a Spacecraft, Sickbay's life, Kira's pump."""
+        """A creature of this seat's has just entered — however it got there: every route a creature arrives by calls this (a cast, the host's
+        put, a person's manual move, a token, a blink return, a reanimation). Deanna Troi's "enters with an additional counter", Zefram's charge
+        on a Spacecraft, Sickbay's life, Kira's pump, Support Mission's quest counter and the creature's own. A same-shape trigger the table does
+        NOT run by itself says so, once per instance (enter_todo below)."""
         said = []
         for q in self.battlefield:
             if q.face_down:
@@ -1200,13 +1213,58 @@ class VirtualPlayer:
                 said.append(f"{q.name}: I gain 1 life.")
             # Support Mission: a quest counter on the enchantment (kept apart from +1/+1 counters), then one +1/+1 counter on the creature,
             # or two once the enchantment has the number of quest counters its text names (counting the one just put on)
-            m = re.search(r"Whenever a creature you control enters, put a quest counter on this \w+\. Put a \+1/\+1 counter on that creature\. "
-                          r"If this \w+ has (\w+) or more quest counters on it, instead put two \+1/\+1 counters on that creature", t)
-            if m and p.is_("Creature") and p in self.battlefield:
+            m = QUEST_TRIGGER.search(t)
+            if m and (p.is_("Creature") or p.face_down) and p in self.battlefield:
                 q.quest += 1
                 n = 2 if q.quest >= num(m.group(1)) else 1
                 p.counters += n
                 said.append(f"{q.name} gets a quest counter ({q.quest}); {self.shown(p)} gets {'a +1/+1 counter' if n == 1 else 'two +1/+1 counters'}.")
+        return said + self.enter_todo(p)
+
+    def enter_todo(self, p: Perm) -> list[str]:
+        """"(retro 2026-11-22, Support Mission) A "Whenever (…) creature(s) you control enters, …" trigger on this board the table does not run
+        by itself says so ONCE PER INSTANCE it should fire — the permanent's name and the entering creature named — instead of one note when the
+        permanent lands and silence after (Support Mission's row: the note surfaced at its cast and every later instance was silently dropped).
+        The twin on an artifact ("nontoken artifact you control enters", Conquest Mission) rides the same entry routes. Cheap and non-spamming:
+        the runner's own quest (Support Mission), life (Sickbay) and pump (Kira) shapes are excluded here by their own exact lines, so what stays
+        is a trigger nothing on the table runs; a token and a face-down 2/2 count as a creature, "Spacecraft" and landfall lines don't read as this
+        (an artifact-token twin does: an artifact token is not the "nontoken" the card names)."""
+        said = []
+        if probing():
+            return said
+        creature_ = p.is_("Creature") or p.face_down            # a face-down card is a 2/2 creature for as long as it is face down
+        artifact_ = not p.token and "Artifact" in (p.card.get("types") or [])
+        if not (creature_ or artifact_):
+            return said
+        for q in list(self.battlefield):
+            if q.face_down:
+                continue
+            for line in active_text(q.card, q.charge).split("\n"):
+                line = line.strip()
+                if not line.startswith("Whenever"):
+                    continue
+                head, eff = (line.split(", ", 1) + [""])[:2]
+                cond = head[len("Whenever "):].strip()
+                if not eff or not cond.lower().endswith("enters"):   # "enters or attacks", "enters or deals damage"…: no entry alone triggers it
+                    continue
+                kind_ = creature_ and re.search(r"creatures?\b", cond, re.I) and "you control" in cond
+                kind_ = kind_ or (artifact_ and "nontoken artifact" in cond.lower() and "you control" in cond)
+                if not kind_:
+                    continue
+                if q is p and re.match(r"another ", cond, re.I) and "this creature" not in cond:
+                    continue                                     # "another …": the permanent itself entering does not trigger it (the runner agrees)
+                if "another nontoken creature you control enters" in cond and "Role token" in (q.card.get("text") or ""):
+                    continue                                     # Gylwain's shape: the Role is already asked for in enter_effects
+                eff_p = re.sub(r"\s*\([^)]*\)", "", eff).strip()
+                low = eff_p[:-1].lower().strip() if eff_p.endswith(".") else eff_p.lower().strip()
+                if creature_ and (QUEST_TRIGGER.fullmatch(line)
+                                  or (cond == "a creature you control enters" and low == "you gain 1 life")
+                                  or (cond == "another creature you control enters" and low == "it gets +1/+1 until end of turn")):
+                    continue                                     # the runner's own shapes: done above, by themselves
+                key = (q.name, eff_p)
+                n = self.__dict__.setdefault("_enter_todo", {}).get(key, 0) + 1
+                self.__dict__["_enter_todo"][key] = n
+                self.todo.append(f"{q.name}: {self.todo_name(p)} entered — by hand: {eff_p}" + (f" (instance {n})" if n > 1 else ""))
         return said
 
     def left_graveyard(self) -> list[str]:
@@ -1551,6 +1609,12 @@ class VirtualPlayer:
         # OTHER player's one choice settles both halves (opp_draw_offer; the two sentences were parked one on the caster's to-do, one nowhere).
         text = re.sub(r"[Tt]arget opponent may have you draw (a|an|one) card\.?\s+If they don't, they lose (\d+) life and you surveil (\d+)\.?",
                       r"target opponent may have you draw \1 card ||else|| they lose \2 life and you surveil \3", text, flags=re.I)
+        # Support Mission: three sentences that are ONE trigger the runner answers at each entry of a creature you control (creature_entered),
+        # read as one sentence, so coverage and every resolver treat the whole of it as the engine's own (retro 2026-11-22: the three lines each
+        # read as by-hand, which was the one note when it landed and nothing after).
+        text = re.sub(r"(Whenever a creature you control enters, put a quest counter on this \w+)\. (Put a \+1/\+1 counter on that creature)\. "
+                      r"(If this \w+ has \w+ or more quest counters on it, instead put two \+1/\+1 counters on that creature)",
+                      r"\1, \2, and \3", text, flags=re.I)
         text = HAND_PEEKS_RX.sub(lambda m: next(w for g, w in HAND_PEEK_WORDS if m.group(g)), text)
         for raw in re.split(r"(?<=[.])\s+|\n", text):
             raw = raw.strip()
@@ -1741,6 +1805,10 @@ class VirtualPlayer:
         """One sentence. None: the table can't do it (the caller says so at the table). Never half-does a sentence it can't finish."""
         t = s.rstrip(".").strip()
         low = t.lower()
+        if QUEST_FOLDED.fullmatch(t):
+            # Support Mission: the runner answers it at each entry of a creature you control (creature_entered), not when a spell resolves:
+            # this sentence is the engine's own, and reads as nothing to do here (coverage says so too, instead of a "By hand" note).
+            return []
         who = self._subject(src)
         # ── you ──
         m = re.fullmatch(r"(?:you )?draw (a|an|one|two|three) cards?", low)
@@ -2090,16 +2158,18 @@ class VirtualPlayer:
         if m:                                              # Porthos, Murf
             tok = {"name": f"{m.group(1)} token", "types": ["Creature"], "subtypes": [], "supertypes": ["Legendary"], "power": m.group(2), "toughness": m.group(3),
                    "text": "", "keywords": ["Indestructible"] if m.group(4) else []}
-            self.battlefield.append(Perm(tok, token=True))
-            return [f"I create {m.group(1)}, a legendary {m.group(2)}/{m.group(3)} token."]
+            t_ = Perm(tok, token=True)
+            self.battlefield.append(t_)
+            return [f"I create {m.group(1)}, a legendary {m.group(2)}/{m.group(3)} token."] + self.creature_entered(t_)
         m = re.fullmatch(r"create a tapped (\d+)/(\d+) ([\w ,'-]+?) creature token", t, re.I)
         if m:
             said_ = self.token_phrase(1, m.group(1), m.group(2), m.group(3))
             self.battlefield[-1].tapped = True
             return said_
         if low == "create a token that's a copy of this creature" and src is not None:
-            self.battlefield.append(Perm(dict(src.card), token=True))
-            return [f"I create a token copy of {src.name}."]
+            t_ = Perm(dict(src.card), token=True)
+            self.battlefield.append(t_)
+            return [f"I create a token copy of {src.name}."] + self.creature_entered(t_)
         m = re.fullmatch(r"put a \+1/\+1 counter on each ([\w'-]+) you control", low)
         if m:
             hits = [q for q in self.creatures() if m.group(1) in [x.lower() for x in (q.card.get("subtypes") or [])] or m.group(1) in q.name.lower()]
@@ -2165,6 +2235,7 @@ class VirtualPlayer:
                 q = Perm(card, sick=True)
                 owner.battlefield.append(q)
                 said.append(f"{card['name']} returns to the battlefield.")
+                said += owner.creature_entered(q)          # it entered: its owner's "… you control enters" triggers fire
                 said += owner.saga_entered(q)
             return said or ["Nothing was exiled with it."]
         # ── the others (the server knows who they are, and whose life it is to change) ──
@@ -2351,9 +2422,12 @@ class VirtualPlayer:
         types = (["Artifact"] if any(w.lower() == "artifact" for w in ws) else []) + ["Creature"]
         tok = {"name": f"{kind or ws[-1]} token", "types": types, "subtypes": kind.split(), "power": str(power), "toughness": str(toughness),
                "text": granted.strip().strip('"').replace('with "', "").strip('"'), "keywords": ["Haste"] if haste else []}
+        said = []
         for _ in range(n):
-            self.battlefield.append(Perm(dict(tok), token=True, sick=not haste))
-        return [f"I create {n if n != 1 else 'a'} {power}/{toughness} {kind or ws[-1]} token{'s' if n != 1 else ''}" + (" with haste." if haste else ".")]
+            t_ = Perm(dict(tok), token=True, sick=not haste)
+            self.battlefield.append(t_)
+            said += self.creature_entered(t_)              # a token entering is a creature entering (Support Mission, Sickbay)
+        return [f"I create {n if n != 1 else 'a'} {power}/{toughness} {kind or ws[-1]} token{'s' if n != 1 else ''}" + (" with haste." if haste else ".")] + said
 
     def _bite(self, aim) -> list[str] | None:
         """"One or two target creatures you control each deal damage equal to their power to target creature an opponent controls"
@@ -2419,8 +2493,8 @@ class VirtualPlayer:
                 q = Perm(c, sick="Haste" not in printed_keywords(c))
                 o.battlefield.append(q)
                 lands_ = o.land_entered(q) if q.is_("Land") else []        # a land back from the graveyard enters like any land (R10)
-                return [f"{c['name']} returns to the battlefield."] + left_ + lands_ + o.enter_effects(q, lambda card, cands: max(cands, key=lambda k: o.stats(k)[0])) \
-                    + o.saga_entered(q)
+                return [f"{c['name']} returns to the battlefield."] + left_ + o.creature_entered(q) + lands_ \
+                    + o.enter_effects(q, lambda card, cands: max(cands, key=lambda k: o.stats(k)[0])) + o.saga_entered(q)
             if kind == "tutor":
                 o.library.remove(c)
                 to_field = m.group(3).lower().startswith("onto")
@@ -2433,6 +2507,8 @@ class VirtualPlayer:
                     said.append(f"I search my library, put {c['name']} onto the battlefield" + (", tapped" if q.tapped else "") + ", and shuffle.")
                     if q.is_("Land"):
                         said += o.land_entered(q)
+                    else:
+                        said += o.creature_entered(q)      # a card searched out onto the battlefield entered: its seat's "… enters" triggers fire
                 else:
                     o.hand.append(c)
                     if "reveal it" in m.group(0).lower():     # only a card the text has you reveal is named: otherwise it's a hidden card going to a hand
@@ -3639,6 +3715,7 @@ class VirtualPlayer:
                 q = Perm(dict(c), token=True, sick="Haste" not in printed_keywords(c))
                 self.battlefield.append(q)
                 said.append(f"The copy of {c['name']} becomes a token.")
+                said += self.creature_entered(q)
                 said += self.enter_effects(q, choose_target)
         return said
 
@@ -3818,7 +3895,10 @@ class VirtualPlayer:
             # the same token a spell makes (token_phrase): the type words (minus the colours) name it and are its subtypes, a quoted
             # ability is its text, and "with haste" enters it untapped and ready to attack (retro 2026-11-22: Cha'DIch Investigator's
             # token entered sick — the trigger's own words said haste and were dropped here).
+            before = len(self.battlefield)
             said += self.token_phrase(n, m.group(2), m.group(3), m.group(4), haste=bool(m.group(5)), granted=(m.group(6) or "").strip())
+            for t_ in self.battlefield[before:]:       # the tokens made are creatures that just entered (Support Mission, Sickbay)
+                said += self.creature_entered(t_)
             handled = True
         m = re.search(r"create an? (\w+(?: \w+)?) Role token attached to (up to one |another )?target creature", clause)
         if m and m.group(1) in ROLES:
@@ -4902,7 +4982,8 @@ def _manual(cls):
         if entered is not None and entered.is_("Land"):
             said += self.land_entered(entered)         # a land entering, however it got there
         elif entered is not None:
-            said += self.spacecraft_entered(entered)   # T13: and a Spacecraft gets Zefram's extra charge however it got there
+            said += self.creature_entered(entered)     # its seat's "… you control enters" triggers, however it got there (a Spacecraft's extra
+                                                       # charge is inside it, as before)
         return said
 
     # ── library and zone tools the brain drives by hand (Brainstorm, Ponder, ninjutsu, blink) ──
@@ -5063,7 +5144,8 @@ def _manual(cls):
             p.counters = int(c.get("loyalty") or 0)
         self.battlefield.append(p)
         said = [f"I put {c['name']} onto the battlefield" + (" tapped." if tapped else ".")]
-        said += self.spacecraft_entered(p)                 # T13: Zefram's two extra charge counters on a Spacecraft, however it came in
+        said += self.creature_entered(p)                   # its seat's "… you control enters" triggers (Support Mission, Sickbay), however it came
+                                                           # in: a Spacecraft's extra charge is inside it too, so putting one is never doubled
         if p.is_("Land"):
             said += self.land_enters(p)                    # R10: a land put onto the battlefield does its own enters text (Landfall is left to the cards' own routes: this is also the host's set-up tool)
         said += self.enter_effects(p, lambda card, cands: max(cands, key=lambda k: self.stats(k)[0]))
@@ -5092,6 +5174,7 @@ def _manual(cls):
             q.counters = int(p.card.get("loyalty") or 0)
         self.battlefield.append(q)
         said = [f"I exile {p.name} and return it."]
+        said += self.creature_entered(q)                   # a new object that just entered: its seat's "… you control enters" triggers fire again
         if q.is_("Land"):
             said += self.land_entered(q)
         said += self.enter_effects(q, lambda card, cands: max(cands, key=lambda k: self.stats(k)[0]))
@@ -5114,19 +5197,21 @@ def _manual(cls):
         self.battlefield.append(p)
         import time as _t
         self.last_cast = {"name": "a face-down creature", "perm": p.id, "at": _t.time(), "commander": False}
-        return [f"I cast a creature face down" + (" with ward 2." if p.ward2 else ".")]
+        return [f"I cast a creature face down" + (" with ward 2." if p.ward2 else ".")] + self.creature_entered(p)
 
     def manifest(self, n=1, cloak=False):
         """The top card(s) of the library onto the battlefield face down as 2/2s (cloak: ward {2})."""
-        made = 0
+        word = "cloak" if cloak else "manifest"
+        made, said = 0, []
         for _ in range(n):
             if not self.library:
                 break
-            self.battlefield.append(Perm(self.library.pop(), sick=True, face_down=True, ward2=cloak,
-                                         how="cloak" if cloak else "manifest"))
+            q = Perm(self.library.pop(), sick=True, face_down=True, ward2=cloak,
+                     how="cloak" if cloak else "manifest")
+            self.battlefield.append(q)
             made += 1
-        word = "cloak" if cloak else "manifest"
-        return [f"I {word} the top card of my library." if made == 1 else f"I {word} the top {made} cards of my library."]
+            said += self.creature_entered(q)               # a 2/2 creature entering, face down or not
+        return [f"I {word} the top card of my library." if made == 1 else f"I {word} the top {made} cards of my library."] + said
 
     def turn_up(self, ref, free=False):
         """Turn a face-down permanent face up: pay its disguise/morph/megamorph cost (a manifested or
@@ -5167,17 +5252,22 @@ def _manual(cls):
         return said
 
     def make_tokens(self, name, power, toughness, keywords=(), n=1, tapped=False):
+        said = [f"I create {n} {power}/{toughness} {name} token{'s' if n != 1 else ''}" + (", tapped." if tapped else ".")]
         for _ in range(n):
             tok = {"name": f"{name} token", "types": ["Creature"], "power": str(power), "toughness": str(toughness),
                    "text": "", "keywords": list(keywords)}
-            self.battlefield.append(Perm(tok, token=True, tapped=tapped))
-        return [f"I create {n} {power}/{toughness} {name} token{'s' if n != 1 else ''}" + (", tapped." if tapped else ".")]
+            t_ = Perm(tok, token=True, tapped=tapped)
+            self.battlefield.append(t_)
+            said += self.creature_entered(t_)              # a token entering is a creature entering (Support Mission, Sickbay): one trigger per
+                                                           # token, in the order they arrive
+        return said
 
     def make_token(self, name, power, toughness, keywords=()):
         tok = {"name": f"{name} token", "types": ["Creature"], "power": str(power), "toughness": str(toughness),
                "text": "", "keywords": list(keywords)}
-        self.battlefield.append(Perm(tok, token=True))
-        return [f"I create a {power}/{toughness} {name} token."]
+        t_ = Perm(tok, token=True)
+        self.battlefield.append(t_)
+        return [f"I create a {power}/{toughness} {name} token."] + self.creature_entered(t_)
 
     def discard(self, name):
         c = self.hand_card(name)
