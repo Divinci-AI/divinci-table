@@ -205,8 +205,8 @@ def board_counter_kinds():
     t = Table()
     try:
         t.start()
-        sm = t.onto(M, "Support Mission")
-        op = t.onto(M, "Tal Shiar Operative")
+        op = t.onto(M, "Tal Shiar Operative")              # the creature goes out BEFORE Support Mission: a set-up put fires the quest
+        sm = t.onto(M, "Support Mission")                  # trigger now that every route answers it, and this section counts what IT puts on
         t.call("POST", "/api/brain/counter", {"seat": M, "ref": f"#{sm}", "n": 5})
         t.call("POST", "/api/brain/counter", {"seat": M, "ref": f"#{op}", "n": 2})
         seat = next(s for s in t.call("GET", "/api/board3d", host=False)[1]["seats"] if s["name"] == M)
