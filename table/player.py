@@ -4316,9 +4316,10 @@ def _manual(cls):
                                     f"(legal: {[f'#{p.id} {p.name}' for p in self.aura_targets(c)]})")
             target = self.perm_any_board(on) if any_board_aura_kinds(c) else self.perm(on)
             if target not in self.aura_targets(c):
-                # retro 2026-11-22: with CURRENT types (a Spacecraft is an Aura-legal creature only once it is stationed)
+                # retro 2026-11-22: with CURRENT types (a Spacecraft is an Aura-legal creature only once it is stationed);
+                # like every Aura misaim: nothing was paid, the card is still in the hand
                 raise IllegalAction(f"{c['name']} can't enchant {self.shown(target)}: it isn't "
-                                    f"{'/'.join(k.lower() for k in (any_board_aura_kinds(c) or ['creature']))} now")
+                                    f"{'/'.join(k.lower() for k in (any_board_aura_kinds(c) or ['creature']))} now. Nothing was paid")
         if aura and is_hostile_aura(c) and not on:
             raise IllegalAction(f"{c['name']} goes on an opponent's permanent: name it with --on")
         if aura and is_hostile_aura(c) and on:
