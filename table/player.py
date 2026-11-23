@@ -3812,17 +3812,13 @@ class VirtualPlayer:
             said.append(f"I search my library: I reveal {len(found)} {p.name} and put {'them' if len(found) != 1 else 'it'} into my hand, then shuffle."
                         if found else f"I search my library: no other {p.name}. I shuffle.")
             handled = True
-        for m in re.finditer(r"create (a|two|three) (\d+)/(\d+) ([\w ,]+?) creature tokens?", clause, re.I):  # "Create a..." opens a sorcery (Boarding Action)
+        for m in re.finditer(r"create (a|two|three) (\d+)/(\d+) ([\w ,]+?) creature tokens?( with haste)?( with \"[^\"]*\")?", clause, re.I):  # "Create a..." opens a sorcery (Boarding Action)
             n = {"a": 1, "two": 2, "three": 3}[m.group(1).lower()]
             self.etb_done = getattr(self, "etb_done", set()) | {(p.id, "own-token")}   # the table made it: no second copy by hand
-            for _ in range(n):
-                # "red Klingon Warrior" -> "Klingon Warrior token": keep the creature type (it names the art), drop the colours
-                kind = " ".join(w for w in m.group(4).replace(",", " ").split()
-                                if w.lower() not in ("white", "blue", "black", "red", "green", "colorless", "and", "artifact"))
-                tok = {"name": f"{kind or m.group(4).split(' ')[-1]} token", "types": ["Creature"], "power": m.group(2),
-                       "toughness": m.group(3), "text": "", "keywords": []}
-                self.battlefield.append(Perm(tok, token=True))
-            said.append(f"I create {m.group(1)} {m.group(2)}/{m.group(3)} {m.group(4)} token{'s' if n > 1 else ''}.")
+            # the same token a spell makes (token_phrase): the type words (minus the colours) name it and are its subtypes, a quoted
+            # ability is its text, and "with haste" enters it untapped and ready to attack (retro 2026-11-22: Cha'DIch Investigator's
+            # token entered sick — the trigger's own words said haste and were dropped here).
+            said += self.token_phrase(n, m.group(2), m.group(3), m.group(4), haste=bool(m.group(5)), granted=(m.group(6) or "").strip())
             handled = True
         m = re.search(r"create an? (\w+(?: \w+)?) Role token attached to (up to one |another )?target creature", clause)
         if m and m.group(1) in ROLES:
