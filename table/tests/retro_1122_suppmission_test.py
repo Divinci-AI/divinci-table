@@ -137,6 +137,26 @@ def sm_engine_scaled():
           "the fifth entry (the 'five or more' clause counts the quest counter it just put): two +1/+1", (said, sm.quest, xb.counters))
 
 
+def etb_tokens_once():
+    """A creature whose own enters trigger creates tokens: each new permanent enters exactly ONCE, as on the spell route (token_phrase runs
+    creature_entered for each token, so the trigger route must not run it again): one quest, one life, one counter per entry."""
+    for source, made in (("Cha'DIch Investigator", 1), ("U.S.S. Cerritos, Following Up", 2)):
+        v = seat(M, 7)
+        sm = player.Perm(card("Support Mission"), sick=False)
+        v.battlefield += [sm, player.Perm(card("Sickbay"), sick=False)]
+        p = player.Perm(card(source), sick=False)
+        v.battlefield.append(p)
+        life0, creature_ = v.life, 1 if p.is_("Creature") else 0
+        if creature_:
+            v.creature_entered(p)
+        said = v.enter_effects(p, lambda c_, cands: cands[0])
+        toks = [q for q in v.battlefield if q.token]
+        n = creature_ + made
+        check(len(toks) == made and sm.quest == n and v.life == life0 + n and [t_.counters for t_ in toks] == [1] * made
+              and sum("quest counter" in x for x in said) == made,
+              f"{source}: its enters tokens trigger Support Mission and Sickbay once each", (said, sm.quest, v.life - life0, [t_.counters for t_ in toks]))
+
+
 def note_every_instance():
     """"(2) A runner-less trigger of a permanent already in play says so at EVERY instance: one note per entering creature, the
     permanent's name and the event, never a second silence. The runner's own shapes note nothing."""
@@ -268,6 +288,7 @@ def known_cover():
 
 SECTIONS = [("engine: quest counters and the entering creature, every route", sm_engine_routes),
             ("engine: the threshold is read at the moment it resolves", sm_engine_scaled),
+            ("engine: enters-trigger tokens enter once", etb_tokens_once),
             ("engine: a runner-less trigger notes every instance", note_every_instance),
             ("engine: the artifact twin (Conquest Mission)", note_artifact_twin),
             ("engine: the trigger reads as the engine's own (the one-time note is gone)", known_cover),

@@ -3895,10 +3895,8 @@ class VirtualPlayer:
             # the same token a spell makes (token_phrase): the type words (minus the colours) name it and are its subtypes, a quoted
             # ability is its text, and "with haste" enters it untapped and ready to attack (retro 2026-11-22: Cha'DIch Investigator's
             # token entered sick — the trigger's own words said haste and were dropped here).
-            before = len(self.battlefield)
+            # (token_phrase runs creature_entered for each token it makes, Support Mission and Sickbay included: not run again here)
             said += self.token_phrase(n, m.group(2), m.group(3), m.group(4), haste=bool(m.group(5)), granted=(m.group(6) or "").strip())
-            for t_ in self.battlefield[before:]:       # the tokens made are creatures that just entered (Support Mission, Sickbay)
-                said += self.creature_entered(t_)
             handled = True
         m = re.search(r"create an? (\w+(?: \w+)?) Role token attached to (up to one |another )?target creature", clause)
         if m and m.group(1) in ROLES:
