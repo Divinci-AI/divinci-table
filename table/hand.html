@@ -1401,7 +1401,7 @@ function draw() {
   const combatNote = (you.triggers_first || []).length && !inc.length ? `<div class="alert">${esc(you.triggers_first.join(", "))} is choosing for an attack trigger: your blocks come after that.</div>`
     : you.window ? `<div class="alert">Blocks are declared. Before damage you may cast an instant or a flash card; when you are done, press <b>Pass</b> in the bar at the top.</div>`
     : you.deal ? `<div class="alert">Blocks are in${mineAtk ? ": " + mineAtk.attackers.map(r => `${esc(r.name)} ${r.blocked ? "blocked by " + (r.blockers.map(x => esc(x.name)).join(" and ") || "a creature that has left") : "unblocked"}`).join("; ") : ""}. Act now if you want to, then <button class="gold big" data-dmg>Deal combat damage</button></div>`
-    : mineAtk && (mineAtk.waiting_on || []).length ? `<div class="alert">${mineAtk.stage === "blocks" ? "Waiting for " + esc(mineAtk.waiting_on.join(", ")) + " to declare blocks." : mineAtk.stage === "window" ? "Blocks are in. Waiting for " + esc(mineAtk.waiting_on.join(", ")) + " to pass; then the damage is dealt." : "Your attack's trigger is waiting on " + esc(mineAtk.waiting_on.join(", ")) + "."}</div>` : "";
+    : mineAtk && (mineAtk.waiting_on || []).length ? `<div class="alert">${mineAtk.stage === "blocks" ? "Waiting for " + esc(mineAtk.waiting_on.join(", ")) + " to declare blocks." : mineAtk.stage === "window" ? "Blocks are in. Waiting for " + esc(mineAtk.waiting_on.join(", ")) + " to pass; then the damage is dealt." : mineAtk.stage === "order" ? "Choose your damage order: which blocker is damaged first (Your choice)." : "Your attack's trigger is waiting on " + esc(mineAtk.waiting_on.join(", ")) + "."}</div>` : "";
   $("alert").innerHTML = ($("alert").innerHTML || "") + blockPanel + combatNote;
   const o = S.opponents || {}, pb = S.public_boards || {};
   $("opps").innerHTML = Object.keys(o).length || Object.keys(pb).length ? Object.entries(o).map(([n, v]) => `<div class="card"><b>${esc(n)}</b>
@@ -1784,7 +1784,7 @@ function drawAtkPin() {
   else if (S && PH && PH.player === S.seat && mineAtk && !asOpen) {
     cls = "on wait";
     if (you.deal) html = `<button class="gold big" data-dmg>⚔ Deal combat damage</button>`;
-    else if ((mineAtk.waiting_on || []).length) html = `<div class="as-status">⚔ Attack declared. Waiting for <b>${esc(mineAtk.waiting_on.join(", "))}</b> to ${mineAtk.stage === "blocks" ? "block" : mineAtk.stage === "window" ? "pass (blocks are in)" : "answer"}…</div>`;
+    else if ((mineAtk.waiting_on || []).length) html = `<div class="as-status">⚔ Attack declared. Waiting for <b>${esc(mineAtk.waiting_on.join(", "))}</b> to ${mineAtk.stage === "blocks" ? "block" : mineAtk.stage === "window" ? "pass (blocks are in)" : mineAtk.stage === "order" ? "choose the damage order" : "answer"}…</div>`;
     else html = `<div class="as-status">⚔ Attack declared.</div>`; }
   const sig = cls + html; if (sig === asPinSig) return; asPinSig = sig;
   pin.className = cls; pin.innerHTML = html; document.body.classList.toggle("atk-pinned", !!cls);

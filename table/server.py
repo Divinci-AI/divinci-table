@@ -1862,7 +1862,8 @@ def combat_step_after_block(attacker_seat: str):
 # the defender declares every block (one answer may cover all of them) → a window in the declare-blockers step in which both players may
 # act → ONE combat damage step for all attackers together → only then is the game checked for its end.
 #
-# State: COMBAT["decl"][attacker seat] = {"turn", "stage", "passed", "at"}; stage is triggers → blocks → window → done. Each entry of
+# State: COMBAT["decl"][attacker seat] = {"turn", "stage", "passed", "at"}; stage is triggers → blocks → window → [order: a person attacking
+# into 2+ blockers owes the damage-assignment order (C.R. 510.1c); an agent seat is never asked] → done. Each entry of
 # COMBAT["pending"] stays there until damage, with "answered", "blockers" (the defender's permanent ids), "blocker_seat" and "blocked".
 # COMBAT["used"] is every creature that is blocking. Nothing in here changes a life total before combat_damage_step.
 COMBAT_BATCH = [0]                                   # > 0 while a damage step is being dealt: the game-over check waits for the whole step (M23)
@@ -1975,6 +1976,8 @@ def combat_public() -> dict:
             wait = combat_trigger_holders(sn)
         elif d["stage"] == "blocks":
             wait = sorted({e["defender"] for e in combat_entries(sn) if not e.get("answered")})
+        elif d["stage"] == "order":
+            wait = [sn]
         elif d["stage"] == "window":
             ps = passes_state() if on_turn(sn) and STEPS[PHASE["step"]] == "declare blockers" else {"need": [], "passed": []}
             wait = [n for n in ps["need"] if n not in ps["passed"]]
@@ -2112,6 +2115,8 @@ def combat_block(sn: str, b: dict) -> list[str]:
 def combat_ask(sn: str, d: dict):
     """The attack's triggers are answered: NOW the defenders are asked, once each, for every attacker together (M5, M6)."""
     d["stage"] = "blocks"
+    if sn in VPS:
+        VPS[sn].__dict__.pop("damage_orders", None)  # an order belongs to one combat: never carried into the next
     now = time.time()
     by_def: dict = {}
     for e in combat_entries(sn):
@@ -2206,6 +2211,15 @@ def combat_tick():
                     PRIORITY.update(waiting=[], seats=[])
                     PHASE["step"] = STEPS.index("combat damage")
                     emit("phase", player=PHASE["player"], step=STEPS[PHASE["step"]], index=PHASE["step"], by="combat")
+                owed = combat_order_owed(sn)
+                if owed and ask_damage_orders(sn, owed):
+                    d.update(stage="order", order_at=time.time())    # C.R. 510.1c: no damage until the attacker's order is in
+                    continue
+                d["stage"] = "done"
+                combat_damage_step(sn)
+            if d["stage"] == "order":
+                if combat_order_settle(sn, d):
+                    continue                         # the attacker is still choosing (its answer's own request runs the damage)
                 d["stage"] = "done"
                 combat_damage_step(sn)
         for sn in list(dict.fromkeys(e["attacker"] for e in COMBAT["pending"] if e["attacker"] not in VPS)):
@@ -2217,11 +2231,104 @@ def combat_tick():
                 combat_damage_step(sn, only=loose)
 
 
+def combat_order_blockers(e: dict):
+    """(the blocking seat, this attacker's declared blockers that are still on the battlefield)."""
+    d = VPS.get(e.get("blocker_seat") or e["defender"])
+    return d, [q for q in d.battlefield if q.id in (e.get("blockers") or [])] if d is not None else []
+
+
+def combat_order_owed(sn: str) -> list:
+    """This attacker's combat entries that still owe the damage-assignment order (C.R. 510.1c): an attacking creature of the engine's facing
+    MORE THAN ONE blocker, with no order recorded yet."""
+    a = VPS.get(sn)
+    if a is None:
+        return []
+    orders = a.__dict__.get("damage_orders") or {}
+    return [e for e in combat_entries(sn)
+            if e.get("ref") and attacker_perm(e) is not None and len(combat_order_blockers(e)[1]) > 1 and str(e["ref"]) not in orders]
+
+
+def combat_order_items(sn: str) -> list:
+    v = VPS.get(sn)
+    return [x for x in (v.__dict__.get("pending_choices") or []) if (x.get("then") or {}).get("order")] if v is not None else []
+
+
+def combat_order_drop(sn: str, ref: str | None = None):
+    """Take back the order question for attacker `ref` (None: every one): nothing is left to answer, or the table has answered it."""
+    gone = [x for x in combat_order_items(sn) if ref is None or x["then"]["args"][0] == ref]
+    if gone:
+        VPS[sn].__dict__["pending_choices"] = [x for x in VPS[sn].__dict__["pending_choices"] if x not in gone]
+
+
+def combat_order_default(sn: str, e: dict, why: str = "") -> list:
+    """The table's own order for one attacker (ai_turn.combat_order_policy), said aloud. Returns the blocker ids."""
+    from ai_turn import combat_order_policy
+    a = VPS[sn]
+    d, bs = combat_order_blockers(e)
+    pick = combat_order_policy(d, bs)
+    combat_order_drop(sn, str(e["ref"]))
+    combat_line(sn, f"{e['name']}: {why}damage order: {', then '.join(d.shown(q) for q in pick)}.", "damage")
+    a.__dict__.setdefault("damage_orders", {})[str(e["ref"])] = [q.id for q in pick]
+    return a.__dict__["damage_orders"][str(e["ref"])]
+
+
+def combat_order_automatic(sn: str) -> bool:
+    """Nobody at this seat would be asked on a page: an engine seat, or a pilot seat played by the autopilot or a model (see played_by)."""
+    return not VPS[sn].__dict__.get("asks") or played_by(sn).get("kind") in FIRSTPICK_AUTO_KINDS
+
+
+def ask_damage_orders(sn: str, owed: list) -> bool:
+    """The damage step's one choice (C.R. 510.1c): the ATTACKER facing more than one blocker names the order its damage lands in. A person
+    is asked on their page (/api/brain/choose), one pick per position; the last position is what is left, so two blockers are one pick.
+    An agent seat is not asked: the table orders for it at once by combat_order_policy, so a bot that doesn't know the question never
+    holds the game. A person who hasn't answered in DAMAGE_ORDER_SECS gets the same order (combat_order_settle).
+    Returns True while a question is parked. VP_LOCK is the caller's."""
+    a = VPS[sn]
+    parked = False
+    for e in owed:
+        if combat_order_automatic(sn):
+            combat_order_default(sn, e)
+            continue
+        from ai_turn import combat_order_policy
+        d, bs = combat_order_blockers(e)
+        opts = [{"label": f"{d.shown(q)} {d.stats(q)[0]}/{d.stats(q)[1]} (#{q.id})", "do": {"kind": "note", "text": "", "bid": q.id}}
+                for q in combat_order_policy(d, bs)]
+        question = (f"Damage-assignment order: {e['name']} (dealing {cur_power(e)}) is blocked by {len(bs)}. Pick who takes damage first; "
+                    f"each gets lethal damage before the next gets any"
+                    + (" (trample: the rest reaches the player)." if e["trample"] else "."))
+        for line in a.ask_option(None, question, opts, label=f"{e['name']} deals {cur_power(e)}: which blocker is damaged first?", n=len(bs) - 1,
+                                 then={"source": e["name"], "order": True, "call": "combat_damage_order_store",
+                                       "args": [str(e["ref"]), [[q.id, d.shown(q)] for q in bs]]}):
+            combat_line(sn, line, "block")
+        for sl in a.pending_choices[-1]["slots"][1:]:
+            sl["label"] = f"{e['name']}: which blocker is damaged next?"
+        parked = True
+    return parked
+
+
+def combat_order_settle(sn: str, d: dict) -> bool:
+    """While the order is being chosen: True to keep waiting. A question about a fight that no longer needs one (the attacker or all but one
+    blocker has left) is taken back; one that is lost, has waited DAMAGE_ORDER_SECS, or sits at a seat an agent has since taken over is
+    answered by the table. So the damage step is never blocked for good."""
+    owed = combat_order_owed(sn)
+    refs = {str(e["ref"]) for e in owed}
+    for it in combat_order_items(sn):
+        if it["then"]["args"][0] not in refs:
+            combat_order_drop(sn, it["then"]["args"][0])
+    asked = {it["then"]["args"][0] for it in combat_order_items(sn)}
+    late = time.time() - d.get("order_at", 0) >= DAMAGE_ORDER_SECS
+    for e in owed:
+        if late or str(e["ref"]) not in asked or combat_order_automatic(sn):
+            combat_order_default(sn, e, f"no order was chosen in {DAMAGE_ORDER_SECS:g} s; the table's " if late else "")
+    return bool(combat_order_owed(sn))
+
+
 def combat_damage_step(sn: str, claims: dict | None = None, only: list | None = None) -> list[str]:
     """THE combat damage step of seat `sn`'s attack (M1): every attacker's damage in one batch, from the board as it is NOW.
       - an attacker that left the battlefield deals nothing (M16); a blocker that left neither deals nor takes any, and its attacker stays
         blocked (only trample reaches the player);
-      - within a fight, ai_turn.resolve_block: a first-strike step when anyone in it has first or double strike, then the regular one;
+      - within a fight, ai_turn.resolve_block: a first-strike step when anyone in it has first or double strike, then the regular one, with
+        the attack's own damage-assignment order when the attacker said one (C.R. 510.1c: the ATTACKER names it, ask_damage_orders asks);
       - then what the attack's own triggers do with the hits ("deals combat damage to a player", lifelink), and the account line (T1);
       - the game-over check runs once, after all of it: a seat that goes to 0 in the step still takes the rest of it (M23).
     `claims` ({ref: [player, amount]}) is for attackers sent at a person's real-deck seat, whose life is theirs to mark: the pilot's `damage`.
@@ -2243,6 +2350,7 @@ def combat_damage_step(sn: str, claims: dict | None = None, only: list | None = 
                 COMBAT["pending"].remove(e)
                 ap = attacker_perm(e)
                 if e.get("ref") and ap is None:
+                    combat_order_drop(sn, str(e["ref"]))
                     combat_line(sn, f"{e['name']} has left the battlefield: it deals no damage.", "damage")
                     continue
                 dn = e.get("blocker_seat") or e["defender"]
@@ -2250,6 +2358,13 @@ def combat_damage_step(sn: str, claims: dict | None = None, only: list | None = 
                 if d is None or dn in out0 or e["defender"] in out0:
                     continue
                 blockers = [q for q in d.battlefield if q.id in (e.get("blockers") or [])]
+                order = None                              # the ATTACKER's damage-assignment order (C.R. 510.1c)
+                if a is not None and e.get("ref"):
+                    ref = str(e["ref"])
+                    if len(blockers) > 1 and ref not in (a.__dict__.get("damage_orders") or {}):
+                        combat_order_default(sn, e)       # damage dealt by another route (the turn ended, the host walked on): never stuck
+                    combat_order_drop(sn, ref)
+                    order = (a.__dict__.get("damage_orders") or {}).pop(ref, None)
                 life0 = d.life
                 if e.get("blocked") and not blockers:
                     n = hit_power(e) if e["trample"] else 0
@@ -2260,7 +2375,7 @@ def combat_damage_step(sn: str, claims: dict | None = None, only: list | None = 
                     res = resolve_block(d, None, hit_power(e), e["trample"], e["name"])
                 else:                                # one strike's power: resolve_block deals a double striker's two steps itself
                     res = resolve_block(d, blockers[0], cur_power(e), e["trample"], e["name"], atk=ap, atk_owner=a if ap is not None else None,
-                                        more=blockers[1:])
+                                        more=blockers[1:], order=order)
                 if d.life != life0:
                     emit("life", player=d.name, delta=d.life - life0, by="combat", life=d.life, source=e["name"], attacker=sn)
                 for line in res["said"]:
@@ -2320,6 +2435,10 @@ def combat_gate(sn: str, act: str, b: dict) -> tuple | None:
       damage, next, end, and anything that would walk the turn out of combat (a land, a sorcery-speed cast): not while the attack's
                triggers or the defenders' blocks are still owed; in the window after blocks they are the attacker's PASS, and the damage is
                dealt as soon as everyone else has passed too."""
+    if sn in VPS and PHASE.get("player") is not None and not on_turn(sn) and act in ("cast", "activate", "turn-up"):
+        who = next((n for n, x in (COMBAT.get("decl") or {}).items() if x.get("stage") == "order" and combat_decl(n) is x), None)
+        if who:                                      # nobody has priority while combat damage is being assigned
+            return 409, {**phase_public(), "waiting": who, "error": f"waiting on {who}: assigning combat damage (retry)"}
     if sn not in VPS or PHASE.get("player") is None or not on_turn(sn):
         return None
     v = VPS[sn]
@@ -2359,6 +2478,9 @@ def combat_gate(sn: str, act: str, b: dict) -> tuple | None:
         d["passed"] = True                           # the attacker has nothing more to add: its pass
         (d.get("acted") or set()).discard(sn)
         combat_tick()
+    if d["stage"] == "order":
+        return 409, {**phase_public(), "waiting": sn, "choose": True,
+                     "error": "choose first: the damage-assignment order (which blocker your attacker damages first) is still open"}
     if d["stage"] != "done":
         ps = passes_state()
         waiting = [n for n in ps["need"] if n not in ps["passed"]] or combat_trigger_holders(sn)
@@ -2461,6 +2583,9 @@ def combat_restore(d: dict | None):
     TEAM_TURN.setdefault("begun", set()); TEAM_TURN.setdefault("done", set())
     GAME_OVER.setdefault("over", False); GAME_OVER.setdefault("order", []); GAME_OVER.setdefault("winner", None)
     STEP_FIRED.clear(); STEP_FIRED.update(d.get("STEP_FIRED") or ())
+    for x in (COMBAT.get("decl") or {}).values():
+        if x.get("stage") == "order":
+            x["order_at"] = time.time()               # the clock for a damage order starts again with the table
     if isinstance(d.get("tick"), int):
         _pl.DEATH_TICK[0] = d["tick"]
     if "died" in d:
@@ -3354,6 +3479,7 @@ def unanswered_by_people(attacker_seat: str) -> list:
             and not is_out(e["defender"]) and (not e.get("ref") or attacker_perm(e) is not None)]      # (an attacker that has left the battlefield needs no answer)
 
 
+DAMAGE_ORDER_SECS = float(os.environ.get("TABLE_DAMAGE_ORDER_SECS") or 120.0)   # a person's damage-assignment order; then the table's own
 DEFENDER_GRACE = 20.0      # an agent's `damage` is offered once every attacker is answered, or this long after the attack
 SAY_MAX = 500              # one line of table talk, in characters (a body may be 256 KB; a line read aloud may not)
 SPECTATE: list = []        # spectator snapshots, one per turn start: what /watch shows while the NEXT turn is played

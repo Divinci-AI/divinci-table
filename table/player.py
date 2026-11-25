@@ -2901,6 +2901,32 @@ class VirtualPlayer:
             return ["It has already left the battlefield."]
         return self.move(f"#{p.id}", "hand")
 
+    # ── the damage-assignment order (2026-11-23 retro, C.R. 510.1c): an attacker facing MORE THAN ONE blocker chooses which blocker its
+    #    combat damage lands on first. The ATTACKER's answer, not the blockers' declaration order. ──
+
+    def combat_damage_order_store(self, atk_ref: str, declared: list, picked: list) -> list[str]:
+        """The option's call (the question the damage step parked on this seat): `picked` is the blocker ids this seat named, 1st first;
+        `declared` is one [id, name] pair per blocker the question offered. The order is recorded on this seat under the attacker's ref;
+        the damage step reads it back (ai_turn.resolve_block's `order`) and clears it."""
+        want = [tuple(x) for x in (declared or [])]
+        seen, ids = [], []
+        for it_ in want:
+            try:
+                ids.append(int(it_[0]))
+            except (TypeError, ValueError):
+                continue
+        for x in (picked or []):
+            try:
+                x = int(x)
+            except (TypeError, ValueError):
+                continue
+            if x in ids and x not in seen:
+                seen.append(x)
+        seen += [x for x in ids if x not in seen]            # the last position is not asked: it is what is left
+        self.__dict__.setdefault("damage_orders", {})[str(atk_ref)] = seen
+        name_of = {int(it_[0]): it_[1] for it_ in want}
+        return [f"damage order: {', then '.join(name_of[x] for x in seen)}."]
+
     def tuck_own(self, perm_id: int, where: str) -> list[str]:
         """Guidance Failure: this seat's own permanent goes on the top or the bottom of its library, as it chose."""
         p = next((q for q in self.battlefield if q.id == perm_id), None)
@@ -3085,7 +3111,13 @@ class VirtualPlayer:
             Perm({"name": item["source"], "types": [], "text": ""}, id=item.get("source_id") or 0)
 
     def _option_chosen(self, item: dict, picks: list) -> list[str]:
-        """The seat picked option(s) by index: carry each out, in the card's order."""
+        """The seat picked option(s) by index: carry each out, in the card's order. A damage-assignment ORDER (combat damage, C.R. 510.1c,
+        2026-11-23 retro) is the one shape where the ANSWER is the pick sequence, not the picked indices in sorted order: `then.order` carries
+        it out as ONE call, with the picked blocker ids in the order they were picked. (The caller prefixes the question's source.)"""
+        then_ = item.get("then") or {}
+        if then_.get("order") and item.get("options"):
+            ids = [item["options"][i].get("do", {}).get("bid") for i in picks if isinstance(i, int) and 0 <= i < len(item["options"])]
+            return [x for x in (getattr(self, then_["call"])(*(then_.get("args") or []), [x for x in ids if x is not None]) or []) if x]
         src = self._option_src(item)
         said = []
         for i in sorted(set(picks)):

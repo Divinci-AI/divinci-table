@@ -197,7 +197,7 @@ def decide_block(p: VirtualPlayer, amount: int, attacker: str | None, trample: b
     return resolve_block(p, choice, amount, trample, attacker)
 
 
-def resolve_block(p: VirtualPlayer, choice, amount: int, trample: bool, attacker: str | None, atk=None, atk_owner=None, more=()) -> dict:
+def resolve_block(p: VirtualPlayer, choice, amount: int, trample: bool, attacker: str | None, atk=None, atk_owner=None, more=(), order=None) -> dict:
     """The arithmetic of one attacker hitting this seat, blocked by `choice` (and `more`: menace) or unblocked. atk/atk_owner: the attacking
     permanent, when the table knows it, so its counters, Equipment, tokens and keywords count (first strike, double strike, deathtouch, lifelink,
     indestructible). Without it (a person's declared attacker) the attacker's printed toughness is the best there is.
@@ -208,7 +208,10 @@ def resolve_block(p: VirtualPlayer, choice, amount: int, trample: bool, attacker
 
     Returned: through (what reached this seat: trample over, or a blocked attacker whose blockers all died before it struck), and
     attacker_lifelink, the attacker's lifelink on what it dealt to BLOCKERS only: what reached the player is a combat hit, and the hit's own
-    lifelink is the table's `damage` (player.combat_damage), so counting it here too would gain it twice."""
+    lifelink is the table's `damage` (player.combat_damage), so counting it here too would gain it twice.
+
+    `order` is the attacker's damage-assignment order (C.R. 510.1c), blocker ids, 1st first: damage fills each to lethal before the next.
+    Without it (a person's real-card attacker) it is the declaration order. The summary names each blocker's own damage."""
     who = attacker or "that"
     said = []
     if choice is None:
@@ -216,6 +219,9 @@ def resolve_block(p: VirtualPlayer, choice, amount: int, trample: bool, attacker
         said.append(f"No blocks. I take {amount}; I'm at {p.life}.")
         return {"said": said, "blocker": None, "life": p.life, "through": amount, "attacker_lifelink": 0}
     blockers = [choice, *more]
+    if order:                                            # the order is the attack's own: the first in it takes everything lethal, then the next
+        have = {b.id: b for b in blockers}
+        blockers = [have[i] for i in order if i in have] + [b for b in blockers if b.id not in set(order)]
     known = atk is not None and atk_owner is not None
     ak = set(atk_owner.kws(atk, my_turn=True)) if known else set()
     atk_touch, atk_ind, atk_link = "Deathtouch" in ak, "Indestructible" in ak, "Lifelink" in ak
@@ -241,7 +247,8 @@ def resolve_block(p: VirtualPlayer, choice, amount: int, trample: bool, attacker
     atk_hurt, atk_touched = (atk.damage if known else 0), False
     touched, gone = set(), []
     to_blockers = through = back_total = 0
-    hit_back_by = None
+    back_dealt: dict = {}                                # each BLOCKER's own damage over the fight, first-dealt order (a Perm is no dict key:
+    back_by: dict = {}                                   #  the totals sit under the permanent's id, the permanent next to them)
     for step in steps:
         assigned, step_through = {}, 0
         if atk_alive and deals_in(ak, step):
@@ -261,7 +268,8 @@ def resolve_block(p: VirtualPlayer, choice, amount: int, trample: bool, attacker
             if pw and deals_in(bk[id(b)], step):
                 back += pw
                 back_touch = back_touch or "Deathtouch" in bk[id(b)]
-                hit_back_by = hit_back_by or b
+                back_dealt[id(b)] = back_dealt.get(id(b), 0) + pw
+                back_by[id(b)] = b
                 if "Lifelink" in bk[id(b)]:
                     p.life += pw
                     p.gained_life(pw)                   # "whenever you gain life" hears a blocker's lifelink too
@@ -308,8 +316,22 @@ def resolve_block(p: VirtualPlayer, choice, amount: int, trample: bool, attacker
         said.append(f"{through} tramples over; I'm at {p.life}." if trample else f"{through} gets through; I'm at {p.life}.")
     died = None
     if back_total:
-        said.append(f"{p.shown(hit_back_by)} deals {back_total} back" + (f" — {who} dies." if not atk_alive else "."))
+        # the blockers' damage summary names each blocker's OWN damage (2026-11-23 retro): a 2/1 was said to "deal 9 back" — the first
+        # damaging blocker carrying the pooled total of all of them. One blocker keeps the old line; more than one, one clause each.
+        dealt = [(back_by[i], n) for i, n in back_dealt.items()]
+        if len(dealt) == 1:
+            said.append(f"{p.shown(dealt[0][0])} deals {dealt[0][1]} back" + (f" — {who} dies." if not atk_alive else "."))
+        else:
+            said.append("; ".join(f"{p.shown(b_)} deals {n_}" for b_, n_ in dealt)
+                        + (f" — {who} dies." if not atk_alive else "."))
         if not atk_alive:
             died = attacker or who
     return {"said": said, "blocker": choice.name, "life": p.life, "attacker_died": died, "through": through,
             "attacker_lifelink": to_blockers if atk_link else 0}
+
+
+def combat_order_policy(d: VirtualPlayer, blockers: list) -> list:
+    """The damage-assignment order (C.R. 510.1c) the table gives an attacker that isn't asked, or didn't answer: the blocker that needs the
+    LEAST damage to die first (toughness less damage marked), so as many die as the attacker's power allows; indestructible ones last; ties
+    to the bigger power, then the lower id. `d` is the blockers' seat. A person's options are listed in this order too."""
+    return sorted(blockers, key=lambda q: ("Indestructible" in d.kws(q, my_turn=False), d.stats(q)[1] - q.damage, -d.stats(q)[0], q.id))
