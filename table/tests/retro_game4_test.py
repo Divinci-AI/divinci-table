@@ -1072,10 +1072,12 @@ def main():
             t.onto(M, "General Chang, Cold Warrior")
             vic = t.perm(M, "Porthos token")["id"]
             ch = t.perm(M, "General Chang, Cold Warrior")["id"]
+            ch0 = t.perm(M, "General Chang, Cold Warrior")["counters"]
+            check(t.perm(M, "Deanna Troi, Psychic Counsel") and ch0 == 1, "…and a creature PUT beside Deanna Troi enters with her counter", ch0)
             c, d = t.act(M, "activate", source=f"#{ch}", index=0)
             check(c != 200 and "--sac" in str(d.get("error")), "a sacrifice cost asks what, nothing paid", (c, d))
             c, d = t.act(M, "activate", source=f"#{ch}", index=0, sac=f"#{vic}")
-            check(c == 200 and t.perm(M, "General Chang, Cold Warrior")["counters"] == 1 and t.perm(M, "Porthos token") is None, "General Chang: a counter on each Klingon, for a sacrificed creature", (c, d))
+            check(c == 200 and t.perm(M, "General Chang, Cold Warrior")["counters"] == ch0 + 1 and t.perm(M, "Porthos token") is None, "General Chang: a counter on each Klingon, for a sacrificed creature", (c, d))
             moo = t.perm(M, "Moopsy")["id"]
             t.turn(M)
             c, d = t.act(M, "activate", source=f"#{moo}", index=0)

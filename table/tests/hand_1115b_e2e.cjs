@@ -101,7 +101,8 @@ json.dump({'name':'t','commander':None,'startingLife':20,'mainBoard':[{**C[n],'c
     await until(p => p.player === "Michael" && p.begun && p.step === "main 1");
 
     console.log("counters with their kind (4)");
-    for (const n of ["Support Mission", "Tal Shiar Operative"]) { await host("search", { seat: "Michael", name: n }); await host("put", { seat: "Michael", name: n, quiet: true }); }
+    // the creature goes out first: one entering after Support Mission would add its own quest and +1/+1 counters
+    for (const n of ["Tal Shiar Operative", "Support Mission"]) { await host("search", { seat: "Michael", name: n }); await host("put", { seat: "Michael", name: n, quiet: true }); }
     const s1 = await st("Michael"), sm = s1.permanents.find(p => p.name === "Support Mission"), op = s1.permanents.find(p => p.name === "Tal Shiar Operative");
     await host("counter", { seat: "Michael", ref: "#" + sm.id, n: 5 }); await host("counter", { seat: "Michael", ref: "#" + op.id, n: 2 });
     await sleep(3500);
