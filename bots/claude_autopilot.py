@@ -18,7 +18,8 @@ the seat, and goes on only when the table says the autopilot does again. It neve
 AUTOPILOT_ON_YIELD=exit stops the process instead of standing by.
 
 BACK (2026-11-25). When the table goes back to an earlier step it says so ("rewound"): the bot forgets what it thought it had done and
-reads the table again. In its own turn past main 1 it waits GRACE, then ends that turn again.
+reads the table again. In its own turn past main 1 it waits GRACE, then ends that turn again. Play or draw: asked of this seat, it
+answers "play".
 """
 from __future__ import annotations
 
@@ -519,6 +520,17 @@ def respond_to_held(ph: dict) -> bool:
     return c == 200
 
 
+def choose_play(ph: dict) -> bool:
+    """The host (or TABLE_FIRST) has this seat choose play or draw, and the table asked because it did not yet know the autopilot plays it
+    (started after START, or still running from the table before): answer "play". The table refuses it when a person holds the seat."""
+    fp = ph.get("first_player") or {}
+    if not fp.get("pending") or fp.get("seat") != SEAT:
+        return False
+    c, d = call("POST", "/api/brain/playdraw", {"seat": SEAT, "choice": "play"})
+    print(f"  the choice is mine: play first -> {c} {str(d.get('error') or '')[:100]}", flush=True)
+    return c == 200
+
+
 REWOUND = {"new": False}     # the table said it went back to an earlier step, and the loop has not reset itself for that yet
 
 
@@ -757,6 +769,8 @@ def main():
                 REFUSED.clear()
                 HOLD["until"] = 0.0
             game_id = ph.get("game_id")
+        if choose_play(ph):
+            continue
         if opening_hand(ph):                         # T15: keep or mulligan before the first turn; again next tick until kept
             time.sleep(0.5)
             continue
