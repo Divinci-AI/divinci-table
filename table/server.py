@@ -1342,7 +1342,7 @@ def passes_state() -> dict:
         return {"need": [], "passed": [], "next": None}
     key = (PHASE["player"], PHASE["step"])
     if PASS["key"] != key:                        # a new step (or BACK, or a new turn): nobody has passed yet
-        PASS.update(key=key, passed=[], waiting_on=None, since=time.time())
+        PASS.update(key=key, passed=[], waiting_on=None, since=time.time(), by_hand=False)
     need = passes_needed()
     passed = [n for n in PASS["passed"] if n in need]
     nxt = next((n for n in need if n not in passed), None)
@@ -1350,7 +1350,7 @@ def passes_state() -> dict:
         PASS.update(waiting_on=nxt, since=time.time())
     elif nxt in PILOTS and real_decision(nxt):
         PASS["since"] = time.time()               # v6c: a person with something real to decide is never passed for by the clock
-    elif nxt in VPS and time.time() - PASS.get("since", time.time()) > AI_PASS_TIMEOUT:
+    elif nxt in VPS and not pass_by_hand(nxt) and time.time() - PASS.get("since", time.time()) > AI_PASS_TIMEOUT:
         PASS["passed"].append(nxt)                # an AI seat that didn't answer: pass for it, say so
         emit("pass", by=nxt, ai=is_bot(nxt), driven=True, auto=True, timeout=True, secs=AI_PASS_TIMEOUT, player=PHASE["player"], step=STEPS[PHASE["step"]])
         _append("brain.jsonl", {"ts": round(time.time(), 2), "ai_pass_timeout": nxt, "step": STEPS[PHASE["step"]]})
@@ -1365,7 +1365,7 @@ def passes_state() -> dict:
     if nxt in PILOTS and real_decision(nxt):
         out["no_clock"] = True                        # v6c: a real decision is theirs for as long as it takes (no countdown to show)
         out["decision"] = "blocks" if combat_owed(nxt) else "choice" if (VPS[nxt].__dict__.get("pending_choices")) else "window"   # (blocks: the block panel is the prompt, not the pass chip)
-    elif nxt in VPS and PHASE["player"] is not None:   # a virtual-deck seat has a clock too, and everyone can see it
+    elif nxt in VPS and PHASE["player"] is not None and not pass_by_hand(nxt):   # a virtual-deck seat has a clock too, and everyone can see it
         out.update(deadline=round(PASS["since"] + AI_PASS_TIMEOUT, 2), secs=AI_PASS_TIMEOUT, now=round(time.time(), 2),
                    seconds_left=round(max(0.0, PASS["since"] + AI_PASS_TIMEOUT - time.time()), 1))
     if _human_timer_applies(nxt):                 # the page shows a countdown and goes red as it runs out
@@ -1378,7 +1378,71 @@ def _human_timer_applies(name) -> bool:
     (their own turn is theirs to take), never while the table is on hold or has an open question, never before the
     game starts. PHASE_LOCK is held by the callers (or this is a read of a few plain values)."""
     return bool(HUMAN_PASS_SECS and name and name not in VPS and PHASE["player"] is not None and name != PHASE["player"]
-                and not HOLD["on"] and not any(t.get("kind") == "question" and not t["done"] for t in TODOS))
+                and not pass_by_hand(name) and not HOLD["on"] and not any(t.get("kind") == "question" and not t["done"] for t in TODOS))
+
+
+def pass_by_hand(name) -> bool:
+    """BACK took the table into this step from another turn (or into an agent's turn): until the table moves on from it, whoever is not an
+    agent passes it with their own Pass. No auto-pass and no pass clock: the person has a real chance to act before anything moves."""
+    return bool(PASS.get("by_hand") and name and name != PHASE["player"] and not is_bot(name)
+                and played_by(name).get("kind") not in FIRSTPICK_AUTO_KINDS)
+
+
+# An agent's turn with every pass in is the agent's to move on. One that never does (it ended that turn once, then BACK returned to it; or
+# it stopped looking) used to leave every page with nothing to press. After this long with nothing from its seat, the table moves it on.
+STALL_SECS = float(os.environ.get("TABLE_STALL_SECS") or 90.0)   # 0 = never
+STALL: dict = {"key": None, "since": 0.0}
+SEAT_SEEN: dict = {}  # seat -> when it last sent the table an action
+REWOUND_TURN: dict = {"key": None}                    # (seat, its turn number) BACK returned to: any step of it may need moving on
+
+
+def stalled_seat() -> str | None:
+    """The agent seat whose turn the table should move on now, or None. Only a driven seat played by an agent (never a person's turn),
+    with someone else owing a pass in this step and all of them in, nothing else open, and nothing from the seat for STALL_SECS. In an
+    ordinary turn only at the end step (an agent may think for a long while earlier); in a turn BACK returned to, at any step."""
+    with PHASE_LOCK:
+        p = PHASE.get("player")
+        if not STALL_SECS or GAME_OVER.get("over") or HOLD["on"] or HELD.get("seat") or p not in PILOTS or not PHASE.get("begun") \
+                or played_by(p).get("kind") not in FIRSTPICK_AUTO_KINDS:
+            return None
+        if STEPS[PHASE["step"]] != "end step" and REWOUND_TURN["key"] != (p, VPS[p].turn):
+            return None
+        ps = passes_state()
+        if not ps["need"] or ps["next"] or p in ps["need"] or priority_open() \
+                or any(t.get("kind") == "question" and not t["done"] for t in TODOS) \
+                or any(v.__dict__.get("pending_choices") for n, v in VPS.items() if not is_out(n)) \
+                or any(combat_owed(n) for n in VPS) or unanswered_by_people(p):
+            STALL["key"] = None
+            return None
+        key = (p, VPS[p].turn, PHASE["step"])
+        if STALL["key"] != key:
+            STALL.update(key=key, since=time.time())
+        return p if time.time() - max(STALL["since"], SEAT_SEEN.get(p, 0.0)) >= STALL_SECS else None
+
+
+def stall_loop():
+    """Move a silent agent's turn on (stalled_seat) through the table's own brain route, as the host: the same checks and end-step
+    triggers as the seat's own Next / End."""
+    import urllib.request
+    while True:
+        time.sleep(1.0)
+        try:
+            who = stalled_seat()
+            if who is None:
+                continue
+            r = urllib.request.Request(f"http://127.0.0.1:{args.port}/api/brain/next", method="POST",
+                                       data=json.dumps({"seat": who}).encode(),
+                                       headers={"Content-Type": "application/json", "X-Brain-Token": TOKEN, "X-Table-Stall": "1"})
+            try:
+                urllib.request.urlopen(r, timeout=10).read()
+            except urllib.error.HTTPError:
+                continue                                # (a response window just opened, say: next second)
+            STALL["key"] = None
+            emit("table-note", kind="stall", seat=who,
+                 text=f"Everyone had passed and nothing came from {who}'s seat for {STALL_SECS:g} s: the table moved the turn on.")
+            snapshot()
+        except Exception as e:                          # noqa: BLE001 — never let the loop die
+            print(f"stall_loop: {e}", file=sys.stderr, flush=True)
 
 
 def ai_passed(seat_name: str):
@@ -1412,6 +1476,8 @@ def autopass_round() -> list[str]:
     while ps["next"]:
         n = ps["next"]
         mode = AUTOPASS.get(n, AUTOPASS_DEFAULT)
+        if pass_by_hand(n):                             # BACK just returned here: theirs to pass
+            break
         if n in PILOTS and real_decision(n):            # v6c, the rule: blocks owed, a question open, or something castable after blocks
             break
         if n in PILOTS and n != PHASE["player"]:        # a person's virtual seat: pass only when there is truly nothing to do
@@ -3629,6 +3695,7 @@ def rewind_to(t: dict, by: str) -> tuple[int, dict]:
         with EV_LOCK:
             undone = [e for e in EVENTS if e["id"] > t["ev"] and e["type"] == "say" and e.get("action") not in ("say", "chat", "back")
                       and not any(lo < e["id"] <= hi for lo, hi in VOID)]
+        left_ = PHASE.get("player")                   # whose turn BACK was pressed in
         VPS.clear(); VPS.update(d["VPS"])
         for g, k in ((LIFE, "LIFE"), (COMBAT, "COMBAT"), (ATTACKED, "ATTACKED"), (DAMAGED, "DAMAGED"), (TEAM_TURN, "TEAM_TURN"),
                      (HAND_N, "HAND_N"), (PUBLIC_BOARD, "PUBLIC_BOARD"), (PRIORITY, "PRIORITY")):
@@ -3639,6 +3706,11 @@ def rewind_to(t: dict, by: str) -> tuple[int, dict]:
         PASS.update(key=None, passed=[])               # v6c: the round of the step it returns to starts again (the window after blocks reads it),
         AI_OPENED["key"] = None                        # and is announced again
         _pl.DIED_THIS_TURN[0], _pl.DEATH_TICK[0] = d["died"], d["tick"]
+        key_ = (PHASE["player"], PHASE["step"])
+        agent_ = is_bot(key_[0]) or played_by(key_[0]).get("kind") in FIRSTPICK_AUTO_KINDS
+        PASS.update(key=key_, waiting_on=None, since=time.time(), by_hand=left_ != key_[0] or agent_)   # (pass_by_hand)
+        REWOUND_TURN["key"] = (key_[0], VPS[key_[0]].turn) if key_[0] in VPS else None
+        STALL["key"] = None
         while REWIND and REWIND[-1] is not t:          # the points after it are a future that no longer happened
             REWIND.pop()
         BACK_REQ.clear()
@@ -4352,6 +4424,8 @@ def table_reset_for_new_game():
     PHASE.clear(); PHASE.update(player=None, step=0, begun=False)          # nobody's turn: the first turn is handed out again
     PRIORITY.update(step=None, waiting=[], seats=[], deadline=0.0, beat_until=0.0)
     PASS.clear(); PASS.update(key=None, passed=[], waiting_on=None, since=time.time())
+    STALL["key"] = REWOUND_TURN["key"] = None
+    SEAT_SEEN.clear()
     HOLD.update(on=False, by="")                           # a host's freeze belonged to the last game
     combat_reset()                                         # COMBAT: pending attackers, hits, used, announced, dealt
     COMBAT.pop("decl", None); COMBAT["decl"] = {}
@@ -7233,6 +7307,8 @@ class H(BaseHTTPRequestHandler):
                 if sn is None:
                     return self._send(404, {"error": f"no AI seat '{b.get('seat')}' (seats: {list(VPS)})"})
                 act = self.path.rsplit("/", 1)[-1]
+                if not self.headers.get("X-Table-Stall"):
+                    SEAT_SEEN[sn] = time.time()
                 hand_taps_sweep(sn)                       # (a by-hand tap that something has since untapped can no longer be "taken back")
                 if pilot and sn in PILOTS:                 # who is playing this seat: a person's move takes it back; the autopilot yields to a person
                     yield_ = played_by_gate(sn, self.headers.get("X-Seat-Driver", ""), act)
@@ -8593,6 +8669,7 @@ if args.tls_cert:                              # a second, HTTPS listener: WebXR
     print(f"HTTPS (WebXR): https://<this Mac>:{args.tls_port}/xr", flush=True)
 threading.Thread(target=pilot_auto_begin_loop, daemon=True).start()
 threading.Thread(target=mull_loop, daemon=True).start()
+threading.Thread(target=stall_loop, daemon=True).start()
 if MATCH is not None:
     threading.Thread(target=match_loop, daemon=True).start()
 ThreadingHTTPServer((args.host, args.port), H).serve_forever()

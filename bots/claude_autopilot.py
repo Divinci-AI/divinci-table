@@ -16,6 +16,9 @@ WINS: when the seat's own player makes a move from their page, or says "I'm back
 refuses this bot's moves (409 with "yield": true). The bot then stands by: it plays nothing, asks the table every few seconds who plays
 the seat, and goes on only when the table says the autopilot does again. It never argues with the table about it.
 AUTOPILOT_ON_YIELD=exit stops the process instead of standing by.
+
+BACK (2026-11-25). When the table goes back to an earlier step it says so ("rewound"): the bot forgets what it thought it had done and
+reads the table again. In its own turn past main 1 it waits GRACE, then ends that turn again.
 """
 from __future__ import annotations
 
@@ -414,6 +417,7 @@ def handle_attentions() -> None:
       attacked  -> defend() at once (an attack declared through the board, at any step), which answers every incoming attacker.
       hold      -> no new turn actions for 20 s.
       effect    -> logged once ("draw yours", "that's yours to do"): a pilot has no action for those; a person does them.
+      rewound   -> the loop forgets what it had done this turn (BACK undid it) and reads the table again.
       priority, turn, turn-cancelled -> nothing: the phase loop already passes / plays / ends on its own.
       question, chatter, play, deal  -> nothing: table talk is the banter's (Claude) or nobody's (Fusion)."""
     pending = []
@@ -426,7 +430,9 @@ def handle_attentions() -> None:
     removals = [e for e in pending if e.get("kind") == "removal"]
     for e in pending:
         kind = e.get("kind")
-        if kind == "attacked":
+        if kind == "rewound":
+            REWOUND["new"] = True
+        elif kind == "attacked":
             defend()
         elif kind == "hold":
             HOLD["until"] = max(HOLD["until"], float(e.get("ts") or time.time()) + 20)   # an old hold (read at start-up) is over
@@ -511,6 +517,9 @@ def respond_to_held(ph: dict) -> bool:
     c, d = call("POST", "/api/brain/pass", {"seat": SEAT, "player": ph.get("player"), "step": ph.get("step")})
     print(f"  respond: pass on {h.get('spell')} -> {c}", flush=True)
     return c == 200
+
+
+REWOUND = {"new": False}     # the table said it went back to an earlier step, and the loop has not reset itself for that yet
 
 
 def last_claude_event_id() -> int:
@@ -721,7 +730,7 @@ def main():
     print(f"autopilot for {SEAT} on {BASE}, grace {GRACE:.0f}s", flush=True)
     wait_from, seen, finishing, acted, loops = None, 0, False, False, 0
     acted_turn = None
-    stuck = False
+    stuck, rewound = False, False
     game_id = None
     declare()
     while True:
@@ -756,6 +765,10 @@ def main():
         answer_choices()                             # a trigger can be waiting on this seat on anyone's turn (a death in combat)
         answer_looks()                               # v6e: a surveil/scry the table owes this seat (Fusion sat on a Tricorder's surveil 2026-11-10)
         handle_attentions()                          # removal aimed at this seat, an attack declared at it, a hold (S4)
+        if REWOUND["new"]:                           # BACK: what this loop remembers about the turn no longer happened
+            REWOUND["new"], rewound = False, True
+            wait_from, finishing, acted, acted_turn, stuck = None, False, False, None, False
+            REFUSED.clear()
         here = (ph.get("player"), ph.get("step"))
         loops += 1                                   # the phase reply says game_over itself on a bot-only table; the life read
         life = (call("GET", "/api/life")[1] or {}) if loops % 3 == 0 else {}   # is the fallback for tables with people (every 3rd loop)
@@ -807,14 +820,24 @@ def main():
         if not my_turn(ph):
             acted = False
         # main 1 normally; main 2 too, for a 2HG teammate whose partner moved the shared turn on before this seat acted
-        if my_turn(ph) and ph.get("begun") and not acted and (ph.get("step") == "main 1" or
-                                                              (ph.get("teams") and ph.get("step") == "main 2")):
+        if not my_turn(ph):
+            rewound = False
+        playable = ph.get("step") == "main 1" or bool(ph.get("teams") and ph.get("step") == "main 2")
+        # BACK can return to a later step of a turn this bot already ended: nothing left to play there, only to end it (after the same wait)
+        underway = rewound and not playable and int(ph.get("index") or 0) > 3
+        if my_turn(ph) and ph.get("begun") and not acted and (playable or underway):
             if wait_from is None:
                 wait_from, seen = time.time(), last_claude_event_id()
             now_seen = last_claude_event_id()
             if now_seen != seen:                         # Claude is playing by hand: keep out of its way
                 wait_from, seen = time.time(), now_seen
             elif time.time() - wait_from >= GRACE and time.time() >= HOLD["until"]:
+                rewound = False
+                if underway:
+                    print(f"  the table went back into my turn ({ph.get('step')}): ending it", flush=True)
+                    wait_from, finishing, acted = None, True, True
+                    acted_turn = (call("GET", f"/api/brain/state?seat={SEAT}")[1] or {}).get("turn")
+                    continue
                 play_turn()
                 wait_from, finishing, acted = None, True, True   # keep ending until the other player's turn starts
                 acted_turn = (call("GET", f"/api/brain/state?seat={SEAT}")[1] or {}).get("turn")
