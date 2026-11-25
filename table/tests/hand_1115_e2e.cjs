@@ -1,6 +1,6 @@
-// Game retro 2026-11-15, the page level: (6) the "It's your turn" banner's button IS Begin my turn (it sends the same request as the step row's
-// button), with a small ✕ to dismiss; (4) a summoning-sick creature's {T} mana ability offers no "Add … to pool" buttons on /hand: a disabled
-// button says why; (9) every one of your creatures has a visible, clickable edge on the mat, however many there are (Collation Trimatrix, an
+// Game retro 2026-11-15, the page level: (6) a turn handed to you puts NO banner on the page (but see hand_mate_begin_e2e.cjs) (its "Begin my turn" only repeated the step row's
+// button, and with the table beginning turns by itself it could only be refused); the step row's button begins the turn; (4) a summoning-sick
+// creature's {T} mana ability offers no "Add … to pool" buttons on /hand: a disabled button says why; (9) every one of your creatures has a visible, clickable edge on the mat, however many there are (Collation Trimatrix, an
 // artifact creature cast ninth, was placed under the artifacts grid). A real server on a free port (never a live game's), a real browser, every press through the page.
 //   PW=~/Documents/server/workspace/clients/tests/node_modules/@playwright/test node table/tests/hand_1115_e2e.cjs
 let chromium;
@@ -62,18 +62,19 @@ json.dump({'name':'t','commander':None,'startingLife':20,'mainBoard':[{**C[n],'c
     await page.goto(`${BASE}/hand?player=Michael#key=${encodeURIComponent(K.Michael)}`);
     await page.waitForSelector("#mat .canvas", { timeout: 15000 }); await sleep(1500);
 
-    console.log("the turn banner (6)");
+    console.log("the start of your turn (6)");
     await seat("Claude", "end", { text: "over" });
     await until(p => p.player === "Michael");
-    const btn = page.locator("[data-beginturn]");
-    await btn.waitFor({ timeout: 10000 }).catch(() => {});
-    check(await btn.isVisible() && (await btn.textContent()).trim() === "Begin my turn", "the banner's button reads Begin my turn", await page.locator("body").textContent().then(t => t.slice(0, 200)));
-    check(await page.locator("[data-dismiss]").first().isVisible(), "…with a small dismiss beside it");
-    check(!(await ph()).begun, "…and the turn hasn't begun before it is pressed");
-    await btn.click();
+    const begin = page.locator("#begin");
+    await page.waitForFunction(() => !document.getElementById("begin").disabled, null, { timeout: 10000 }).catch(() => {});
+    await sleep(3500);                                     // (the page reads events every 1.2 s: it has seen the turn handed over)
+    const note = (await page.locator("#alert").textContent()).trim();
+    check(note === "", "no banner on your turn (and no stray \"(NEXT)\" note in its place)", note);
+    check(await page.locator("[data-beginturn]").count() === 0 && await page.locator("#alert button").count() === 0, "…no banner button and no ✕", await page.locator("#alert").innerHTML());
+    check(!(await ph()).begun && await begin.isVisible() && await begin.isEnabled(), "the step row's Begin my turn is there to press", JSON.stringify(await ph()).slice(0, 200));
+    await begin.click();
     const p1 = await until(p => p.player === "Michael" && p.begun && p.step === "main 1", 15);
-    check(p1.begun && p1.step === "main 1", "pressing it begins the turn (untap, draw): main 1, as the step row's button does", JSON.stringify(p1).slice(0, 200));
-    check(!(await btn.isVisible().catch(() => false)), "…and the banner goes away");
+    check(p1.begun && p1.step === "main 1", "pressing it begins the turn (untap, draw): main 1", JSON.stringify(p1).slice(0, 200));
 
     console.log("a summoning-sick mana creature (4)");
     await host("search", { seat: "Michael", name: "Xenobotanist" }); await host("put", { seat: "Michael", name: "Xenobotanist", quiet: true });

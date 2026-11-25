@@ -1600,7 +1600,7 @@ document.body.addEventListener("click", async e => {
   if (d.pass !== undefined) { alert = null; draw(); return passNow(); }
   if (d.dismiss !== undefined) { alert = null; return draw(); }
   if (d.playdraw !== undefined) { const res = await act("playdraw", { choice: d.playdraw }); if (res) { pdSig = ""; refreshPhase(); } return; }
-  if (d.beginturn !== undefined) { alert = null; draw(); return $("begin").onclick(); }   // the banner's button IS Begin my turn: the same request
+  if (d.beginturn !== undefined) { alert = null; draw(); return $("begin").onclick(); }   // (a teammate's banner only: the same request as Begin my turn)
 });
 let blockPick = {}, survBin = new Set(), takeArm = {};
 // An aimed trigger is waiting on you (a Landfall counter, an enters trigger you didn't aim when you cast it): the table holds the turn until you answer.
@@ -1905,7 +1905,8 @@ async function poll() {
     if (since !== "latest" && !r.restarted) for (const e of r.events) {
       const own = e.type === "say" && e.speaker === me();   // my own lines aren't logged twice, but still reload (turn start: untap + draw)
       if (e.type === "attention" && (e.addressee || "").toLowerCase() === me().toLowerCase()) {
-        if (e.kind === "turn") alert = { html: "It's your turn. <button class='gold' data-beginturn>Begin my turn</button> <button data-dismiss title='hide this; Begin my turn stays in the step row' aria-label='Dismiss'>✕</button>" };
+        if (e.kind === "turn") alert = !mateOnSharedTurn() ? null   // no banner (an old note goes): the table begins the turn, or the step row's button does
+          : { html: "It's your turn. <button class='gold' data-beginturn>Begin my turn</button> <button data-dismiss title='hide this' aria-label='Dismiss'>✕</button>" };
         else if (e.kind === "priority" || e.kind === "respond") { needLoad = true; continue; }   // (respond: the held-spell prompt below draws itself from /api/phase)   // T17: the priority chip (top of the page) is the one prompt: no second banner
         else if (e.kind === "attacked") {                  // the panel under the life total lists every attacker, with what the table lets block it
           alert = null; needLoad = true;
@@ -1926,6 +1927,9 @@ async function poll() {
 function canUntap() { return !!PH && !!S && PH.player === S.seat && PH.step === "untap"; }
 let uiUntap = false;
 function canBegin() { return !!PH && !!me() && PH.player === me() && !PH.begun && PH.index < (PH.steps || []).indexOf("main 1"); }
+// Two-Headed Giant, the teammate who doesn't lead the shared turn: the step row's Begin my turn stays disabled for them (the turn is in the
+// lead's name), so the banner, when the host hands them the turn, is their one button to untap and draw.
+function mateOnSharedTurn() { const t = (PH && PH.teams) || {}; return !!(PH && PH.player && PH.player !== me() && t[me()] && t[me()] === t[PH.player]); }
 const STEP_LABEL = { "untap": "Untap", "upkeep": "Upkeep", "draw": "Draw", "main 1": "Main 1", "beginning of combat": "Combat", "declare attackers": "Attackers", "declare blockers": "Blockers", "combat damage": "Damage", "main 2": "Main 2", "end step": "End", "cleanup": "Cleanup" };
 function renderSteps() {
   const bar = $("stepbar"), steps = (PH && PH.steps) || [], i = PH ? steps.indexOf(PH.step) : -1, mine = !!(PH && S && PH.player === S.seat);
