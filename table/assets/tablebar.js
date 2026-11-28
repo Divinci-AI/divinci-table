@@ -153,10 +153,12 @@
     const ps = p.passes || { need: [], passed: [], next: null }, left = ps.need.filter(n => !ps.passed.includes(n)).length;
     const waiting = (p.waiting || []).length > 0 && p.seconds_left > 0;
     const dots = p.steps.map((_, i) => `<span class="tbd ${i < p.index ? "done" : i === p.index ? "on" : ""}"></span>`).join("");
+    // /hand has no status line of its own: the pass clock (a seat that doesn't answer is passed for when it runs out) shows here
+    const clock = here === "/hand" && ps.next && ps.seconds_left != null ? ` (${Math.ceil(ps.seconds_left)}s)` : "";
     let main = "";
     if (!p.player) main = p.mulligan && p.mulligan.on ? `<span class="w">opening hands: waiting on ${E((p.mulligan.waiting || []).join(", "))}</span>` : `<button data-s="next">START ▸</button>`;
-    else if (ps.next && ps.next === me2) main = `<button data-s="next">✋ ${left > 1 || pilot ? "Pass" : "NEXT"} ▸</button>`;
-    else if (ps.next) main = `<span class="w">waiting on ${E(ps.next)}</span>`;
+    else if (ps.next && ps.next === me2) main = `<button data-s="next"${clock ? ' title="when the time runs out the table passes for you"' : ""}>✋ ${left > 1 || pilot ? "Pass" : "NEXT"}${clock} ▸</button>`;
+    else if (ps.next) main = `<span class="w">waiting on ${E(ps.next)}${clock}</span>`;
     else if (p.player === me2 && pilot) main = (here === "/hand" ? "" : `<a class="tbs-a" href="/hand">Hand ▸</a>`) +
       (p.step === "untap" ? `<button data-s="begin">Begin turn ▸</button>` : `<button data-s="end">End turn ▸</button>`);
     else if (p.player === me2) main = `<button data-s="next" ${waiting ? "disabled" : ""}>${p.index >= p.steps.length - 1 ? "END TURN" : "NEXT"} ▸</button>`;
@@ -171,7 +173,7 @@
     const narrow = matchMedia("(max-width:520px)").matches, full = !narrow || stripMore;
     const lifeGrp = myLife === null ? "" : `<span class="grp" title="your life: only you change it">♥ <b>${E(myLife)}</b>` +
       (full ? [-5, -1, 1, 5].map(d => `<button class="q" data-s="life" data-d="${d}">${d > 0 ? "+" : "−"}${Math.abs(d)}</button>`).join("") : "") + `</span>`;
-    strip.innerHTML = lifeGrp + manaGrp + `<span class="grp"><span>${narrow && p.player && p.player === me2 ? "" : `<b>${E(p.player || "—")}</b> · `}${E(p.step || "not started")}</span>${full ? `<span>${dots}</span>` : ""}` +
+    strip.innerHTML = lifeGrp + manaGrp + `<span class="grp"><span>${narrow && p.player && p.player === me2 ? "" : `<b>${E(p.player || "—")}</b> · `}${E((here === "/hand" && !p.player ? "" : p.step) || "not started")}</span>${full ? `<span>${dots}</span>` : ""}` +
       (waiting ? `<span class="w">${E(p.waiting.join(", "))} may respond… ${Math.ceil(p.seconds_left)}s</span>` : "") +
       (p.hold ? `<span class="w">⏸ on hold</span>` : "") +
       (p.back_request && me2 && p.back_request.by !== me2 ? `<button data-s="backok" title="${E(p.back_request.by)} asked to go back">↶ Confirm BACK to ${E(p.back_request.to)} (${E(p.back_request.by)} asked)</button>` : "") +

@@ -29,7 +29,6 @@ select{padding:7px;border-radius:8px;background:#071820;color:var(--ink);border:
 .card{padding:9px 0;border-bottom:1px solid #ffffff10;overflow:auto}.card:last-child{border:0}
 .card b{color:var(--gold-hi)}.card .t{color:var(--dim);font-size:13.5px}.card .x{font-size:13.5px;color:#cfdcdc;margin:3px 0}
 .tag{display:inline-block;font-size:12px;padding:1px 7px;border-radius:999px;background:#ffffff14;margin-left:4px}
-.life{font:800 28px ui-monospace,Menlo,monospace}
 #err{color:var(--warn);min-height:1.2em}
 #log{max-height:180px;overflow:auto;font-size:14px;color:#cfdcdc}
 
@@ -127,6 +126,9 @@ button.big{min-height:52px;font-size:17px}
 #matgy{position:fixed;inset:0;z-index:9500;background:#000b;display:none;align-items:center;justify-content:center;padding:calc(var(--tb-h,52px) + 8px) 0 calc(var(--hud-h,50px) + 8px)}
 #matgy .box{background:#0d1d25;border:1px solid #d9b46a66;border-radius:12px;padding:12px;max-width:min(860px,94vw);max-height:100%;overflow:auto}
 @media (min-width:900px){#matpanel{display:block}#fieldpanel,#oppspanel{display:none}}
+/* graveyard / exile buttons: a pile the mat shows is opened on the mat, so its button is only for screens without the mat (but see draw()) */
+@media (min-width:900px){#gyrow button.onmat{display:none}}
+#gyrow:empty{display:none}
 
 
 /* Arena-style on a wide screen: the hand is fixed along the bottom, over the battlefield; cards peek up and rise when pointed at */
@@ -265,9 +267,7 @@ body.u-on .tbs [data-s="next"]{display:none}
   <div id="mullpanel"></div>
   <div id="choicepanel"></div>
   <div id="effpanel"></div>
-  <div class="panel"><div style="display:flex;justify-content:space-between;align-items:center">
-    <div><span class="life" id="life">—</span> <span class="sub">life</span></div>
-    <div class="sub" id="phase">—</div></div>
+  <div class="panel">
     <div id="startrow" style="display:none;margin-top:8px"><button class="gold" id="start">Start the game</button>
       <span class="sub">or roll for who goes first on the stage</span></div>
     <div id="stepbar" aria-label="Steps of the turn"></div>
@@ -1349,12 +1349,15 @@ function matEx(name) {
 }
 function draw() {
   if (!S) { $("hand").innerHTML = ""; $("field").innerHTML = ""; return; }
-  $("who").textContent = `${S.seat} · ${S.commander || ""} · ${S.library ?? "?"} cards in library`;
-  $("life").textContent = S.life ?? (S.life_table || {})[S.seat] ?? "—";
+  $("who").textContent = [S.seat, S.commander, `${S.library ?? "?"} cards in library`].filter(Boolean).join(" · ");
   $("mana").textContent = (S.mana_sources?.length ? "Mana: " + S.mana_sources.join(", ") : "No untapped mana") + " · Cast taps your lands for you: don't tap them first.";
   $("alert").innerHTML = alert ? `<div class="alert">${alert.html}</div>` : "";
   { const gyOf = n => n === S.seat ? (S.graveyard || []) : (((S.opponents || {})[n] || {}).graveyard || (((B3 && B3.seats) || []).find(s => s.name === n) || {}).graveyard || []);
-    $("gyrow").innerHTML = [S.seat, ...Object.keys(S.opponents || {})].map(n => exOf(n).length ? `<button data-ex="${esc(n)}" title="open ${esc(n)}'s exile">📦 ${n === S.seat ? "My" : esc(n) + "'s"} exile (${exOf(n).length})</button>` : "").join("") + [S.seat, ...Object.keys(S.opponents || {})].map(n => `<button data-gy="${esc(n)}" title="open ${esc(n)}'s graveyard">🪦 ${n === S.seat ? "My" : esc(n) + "'s"} graveyard (${gyOf(n).length})${n === S.seat && (S.zone_abilities || []).some(a => a.zone === "graveyard") ? ` · ${(S.zone_abilities || []).filter(a => a.zone === "graveyard" && a.can !== false).length} usable` : ""}</button>`).join(""); }
+    // "onmat": the mat has a pile of its own for this seat (mine always; the other player's when there is just one: with more, their piles
+    // are drawn on the same spot and cover each other), so the button is hidden wherever the mat is shown. My own exile keeps its button
+    // everywhere: it may hold cards I can still play, and a card dragged over its pile on the mat covers it.
+    const others = ((B3 && B3.seats) || []).map(s => s.name).filter(n => n !== S.seat), onMat = n => n === S.seat || (others.length === 1 && others[0] === n) ? ' class="onmat"' : "";
+    $("gyrow").innerHTML = [S.seat, ...Object.keys(S.opponents || {})].map(n => exOf(n).length ? `<button${n === S.seat ? "" : onMat(n)} data-ex="${esc(n)}" title="open ${esc(n)}'s exile">📦 ${n === S.seat ? "My" : esc(n) + "'s"} exile (${exOf(n).length})</button>` : "").join("") + [S.seat, ...Object.keys(S.opponents || {})].map(n => `<button${onMat(n)} data-gy="${esc(n)}" title="open ${esc(n)}'s graveyard">🪦 ${n === S.seat ? "My" : esc(n) + "'s"} graveyard (${gyOf(n).length})${n === S.seat && (S.zone_abilities || []).some(a => a.zone === "graveyard") ? ` · ${(S.zone_abilities || []).filter(a => a.zone === "graveyard" && a.can !== false).length} usable` : ""}</button>`).join(""); }
   const hand = S.hand || [];
   const myTurn = !!(PH && PH.player && S && PH.player === S.seat);       // land, attack and end-turn are for your own turn
   const handSig = JSON.stringify([hand, payMode, payFor, [...payPick], myTurn, S.land_played, S.commander_card, S.commander_in_zone, !!window.CardArt, (S.zone_abilities || []).filter(a => a.zone === "hand"), (S.mana_sources || []).length, hand.length && B3 ? ((B3.seats || []).map(o => (o.permanents || []).length)) : 0]);
@@ -1915,7 +1918,7 @@ async function poll() {
         if (e.kind === "turn") alert = !mateOnSharedTurn() ? null   // no banner (an old note goes): the table begins the turn, or the step row's button does
           : { html: "It's your turn. <button class='gold' data-beginturn>Begin my turn</button> <button data-dismiss title='hide this' aria-label='Dismiss'>✕</button>" };
         else if (e.kind === "priority" || e.kind === "respond") { needLoad = true; continue; }   // (respond: the held-spell prompt below draws itself from /api/phase)   // T17: the priority chip (top of the page) is the one prompt: no second banner
-        else if (e.kind === "attacked") {                  // the panel under the life total lists every attacker, with what the table lets block it
+        else if (e.kind === "attacked") {                  // the block panel lists every attacker, with what the table lets block it
           alert = null; needLoad = true;
         } else alert = { html: `${esc(e.text || e.kind)} <button data-dismiss>OK</button>` };
         draw();
@@ -1956,8 +1959,7 @@ function buttons() {
   $("begin").title = b ? "" : !PH || !PH.player ? "the game has not started" : PH.player !== me() ? `it is ${PH.player}'s turn` : PH.begun ? "you already began this turn" : "begin is for the start of your turn";
 }
 async function refreshPhase() {
-  try { const p = await (await fetch("/api/phase")).json(); PH = p; const ps = p.passes || {}, mine = ps.next && ps.next.toLowerCase() === me().toLowerCase();
-    $("phase").textContent = p.player ? `${p.player} · ${p.step}` + (ps.next ? ` · waiting on ${ps.next}${ps.seconds_left != null ? ` (${Math.ceil(ps.seconds_left)}s${mine ? " — then the table passes for you" : ""})` : ""}` : "") : "game not started";
+  try { const p = await (await fetch("/api/phase")).json(); PH = p;
     $("startrow").style.display = p.player || !me() || (p.mulligan && p.mulligan.on) || (p.first_player && p.first_player.pending) ? "none" : ""; } catch {}
   drawPlayDraw(); buttons(); drawPrio(); drawHeld(); drawZone();
   { const mt = !!(S && PH && PH.player === S.seat); const eb = $("end"); if (eb) { eb.disabled = false; eb.dataset.notmine = mt ? "" : "1"; eb.style.opacity = mt ? "" : ".55"; eb.title = mt ? "" : (endLocalRefusal() || "not your turn"); } if (S && mt !== myTurnShown) { myTurnShown = mt; draw(); } }
