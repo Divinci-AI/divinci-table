@@ -692,7 +692,7 @@ def legal_actions(sn: str) -> dict:
         if not k:
             return
         if k[0] == "mana":
-            if v.plan_payment((c.get("manaCost") or "") + k[1], -v.auto_discount(c)) is None:
+            if v.plan_payment((c.get("manaCost") or "") + k[1], -v.auto_discount(c), spend=_pl.spend_on("cast", c)) is None:
                 return
             body = {"kicked": True}
         else:
@@ -742,12 +742,12 @@ def legal_actions(sn: str) -> dict:
                     offer_land(e_["card"], {"from_exile": True}, f"from exile ({e_.get('by') or 'impulse'}, {v.impulse_window(e_)}): your land for the turn")
         for hc_ in {c_["name"]: c_ for c_ in v.hand}.values():
             cc_ = _pl.cycle_cost(hc_)
-            if cc_ and v.plan_payment(cc_) is not None:
+            if cc_ and v.plan_payment(cc_, spend=_pl.spend_on("ability", hc_)) is not None:
                 add("cycle", {"name": hc_["name"]}, f"basic landcycling {cc_}")
         for bc in (v.graveyard if main else []):         # Beam me up: from the graveyard, returning a creature
             cost_ = _pl.beam_cost(bc)
             mine_c = [p for p in v.battlefield if p.is_("Creature")]
-            if cost_ and mine_c and v.plan_payment(cost_) is not None:
+            if cost_ and mine_c and v.plan_payment(cost_, spend=_pl.spend_on("cast", bc)) is not None:
                 sl_ = _pl.card_slots(bc)
                 tg_ = first_legal_aim(sn, sl_)
                 if tg_ is not None and not any(a["action"] == "cast" and a["body"].get("beam") and a["body"].get("name") == bc["name"] for a in A):
@@ -781,7 +781,7 @@ def legal_actions(sn: str) -> dict:
                             add("station", {"ship": f"#{ship.id}", "crew": f"#{c.id}"}, f"{v.stats(c)[0]} charge onto {ship.name} ({ship.charge}/{th})")
             for gear in v.battlefield:                     # Equip {N}: only what the mana will pay for, and never onto the creature it is already on
                 cost = _pl.equip_cost(gear.card) if _pl.is_equipment(gear.card) and not gear.face_down else None
-                if cost and v.plan_payment(cost) is not None:
+                if cost and v.plan_payment(cost, spend=_pl.spend_on("ability", gear)) is not None:
                     for c in v.battlefield:
                         if (c.is_("Creature") or c.face_down) and gear.attached_to != c.id:
                             add("equip", {"equipment": f"#{gear.id}", "creature": f"#{c.id}"}, f"pay {cost}: {gear.name} onto {v.shown(c)}")
@@ -1533,7 +1533,7 @@ def pilot_can_respond(n: str) -> bool:
                 if re.search(r"\{T\}|\{Q\}", cost) and p.tapped:
                     continue
                 mana = "".join(re.findall(r"\{(?!T\}|Q\})[^}]+\}", cost))
-                if v.plan_payment(mana) is not None:
+                if v.plan_payment(mana, spend=__import__("player").spend_on("ability", {} if p.face_down else p)) is not None:
                     return True
         return False
     except Exception:                                   # noqa: BLE001 — unsure: let the person decide
@@ -5369,7 +5369,7 @@ def counter_holders(caster: str, card: dict) -> list[str]:
                 continue
             texts = [m_ for m_ in (_pl.modal_options(c) or (0, []))[1]] or [re.sub(r"\s*\([^)]*\)", "", x) for x in (c.get("text") or "").split("\n")]
             k_ = _pl.kicker_of(c)
-            if k_ and k_[0] == "mana" and v.plan_payment((c.get("manaCost") or "") + k_[1]) is not None:
+            if k_ and k_[0] == "mana" and v.plan_payment((c.get("manaCost") or "") + k_[1], spend=_pl.spend_on("cast", c)) is not None:
                 texts.append(_pl.kicked_text(c.get("text") or "", True))       # Highly Illogical kicked: any spell
             if any(sl.get("zone") == "stack" and spell_fits(sl, card) for t_ in texts for sl in _pl.card_slots({"name": c["name"], "types": ["Instant"]}, t_)):
                 out.append(n)
@@ -5521,7 +5521,7 @@ def annotate_legality(sn: str, v: dict):
                 a["by_hand_ok"] = vp.ability_why_not(p, a["index"], sorcery_ok=main, runnable=False) is None
         if x.get("equip_cost"):
             why = None if main else "Equip is sorcery speed: only in your own main phase"
-            why = why or (None if vp.plan_payment(x["equip_cost"]) is not None else f"needs {x['equip_cost']}: {vp.mana_words()}")
+            why = why or (None if vp.plan_payment(x["equip_cost"], spend=_pl.spend_on("ability", p)) is not None else f"needs {x['equip_cost']}: {vp.mana_words()}")
             why = why or (None if any((c.is_("Creature") or c.face_down) and p.attached_to != c.id for c in vp.battlefield) else "no creature to equip")
             x["equip_can"], x["equip_why"] = why is None, why
             # the creatures it may go onto, whether or not it can be paid for right now (the page lights these up for a drag or a tap; the
@@ -5561,7 +5561,7 @@ def annotate_legality(sn: str, v: dict):
             c_["castable_now"] = bool(c_["castable_now"] and why is None)
         if c_.get("cycle_cost"):
             cw = None if started else "the game hasn't started"
-            cw = cw or (None if vp.plan_payment(c_["cycle_cost"]) is not None else f"needs {c_['cycle_cost']}: {vp.mana_words()}")
+            cw = cw or (None if vp.plan_payment(c_["cycle_cost"], spend=_pl.spend_on("ability", card)) is not None else f"needs {c_['cycle_cost']}: {vp.mana_words()}")
             c_["cycle_can"], c_["cycle_why"] = cw is None, cw
     castable = {o[1]["name"] for o in vp.castable()}
     for c_, card in zip(v.get("hand") or [], vp.hand):
@@ -7892,7 +7892,9 @@ class H(BaseHTTPRequestHandler):
                         ACT_STARTS.append(_ev_id[0])       # where this action's events begin: BACK goes to before the step it happened in
                     self._last_code = None
                     with acting(sn):
-                        out = self._brain(act, b)
+                        pool_ = b.get("pay_first") if isinstance(b.get("pay_first"), list) else []      # what the page's pool had tapped: pay with it first
+                        with __import__("player").paying_first(int(str(x)[1:]) for x in pool_[:60] if re.fullmatch(r"#\d{1,9}", str(x))):
+                            out = self._brain(act, b)
                     did = self._last_code is not None and 200 <= self._last_code < 300   # a REFUSED cast (a bad target, no mana) changed nothing: it must not
                     if did and act in ("cast", "turn-up", "manifest") and not on_turn(sn):   # restart the round or count the caster as passed
                         priority_reset(f"{sn} responded ({act})")   # an AI answered in a person's step: round again
@@ -8759,6 +8761,8 @@ class H(BaseHTTPRequestHandler):
                     p = VP.perm(b["ref"])
                     if action == "tap" and b.get("for_mana") and not p.tapped:
                         why_ = VP.mana_tap_refusal(p)          # {T}: Add … on a summoning-sick creature (no haste) can't be activated yet
+                        if not why_ and b.get("given") and VP.mana_menu(p) is None:      # a page that is a moment behind: the giver has left
+                            why_ = f"{VP.shown(p)} has no mana ability right now (the card that gave it one has left)"
                         if why_:
                             raise IllegalAction(why_)
                     p.tapped = action == "tap"

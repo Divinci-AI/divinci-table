@@ -16,8 +16,9 @@ import random
 import re
 import threading
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from itertools import count
+from itertools import count, islice, product
 
 _ids = count(1)
 COLORS = "WUBRG"
@@ -103,6 +104,57 @@ def mana_amount(card: dict) -> int:
     """How many mana one tap makes: Sol Ring's {C}{C}, a '{T}: Add {G}{G}' creature."""
     m = re.search(r"\{T\}: Add ((?:\{[WUBRGC]\})+)", card.get("text") or "")
     return len(re.findall(r"\{", m.group(1))) if m else 1
+
+
+# ── mana abilities a card GIVES to permanents, and mana that may only be spent on some things (retro 2026-11-28) ──
+# Rok-Tahk: 'Creatures you control have "{T}: Add {G}{G}."'; Ambulatory Reactor: 'Artifact creatures you control have "{T}: Add {C}. Spend this
+# mana only to cast an artifact spell or activate an ability of an artifact source."'.
+MANA_GRANT_RX = re.compile(r'^(Other )?(?:([A-Z][a-z]+) )?[Cc]reatures you control have (?:[a-z ,]+? and )?"(\{T\}: Add [^"]+)"\.?$')
+ANY_SPEND = "any"          # sources(): what there is to count or show, whatever it may be spent on
+_PAY_FIRST = threading.local()
+
+
+@contextmanager
+def paying_first(ids):
+    """While this request runs, a payment takes these sources first (the ones a person tapped into their pool, then asked to cast with)."""
+    old = getattr(_PAY_FIRST, "ids", None)
+    _PAY_FIRST.ids = frozenset(ids)
+    try:
+        yield
+    finally:
+        _PAY_FIRST.ids = old
+
+
+class ManaSrc(tuple):
+    """(the permanent that gets tapped, the colours this one mana may be), plus the words it is limited to ("cast an artifact spell …"; None: any
+    use) and whether a "creatures you control have …" grant is the only reason this permanent makes mana (such a creature is tapped last)."""
+    def __new__(cls, perm, cols, limit=None, granted=False):
+        self = super().__new__(cls, (perm, cols))
+        self.limit, self.granted = limit, granted
+        return self
+
+
+def spend_on(kind: str, obj) -> tuple:
+    """What a payment is for: ("cast", the spell's card types) or ("ability", the source's types)."""
+    types = obj.get("types") if isinstance(obj, dict) else obj.types
+    return (kind, tuple(types or ()))
+
+
+def spend_limit(text: str) -> str | None:
+    """The words after "Spend this mana only to", or None."""
+    m = re.search(r"Spend this mana only to ([^.\"]+)", text or "")
+    return m.group(1).strip() if m else None
+
+
+def mana_allowed(limit: str | None, spend) -> bool:
+    """May mana limited to these words pay for `spend`? Words the table can't read allow nothing it pays by itself."""
+    if limit is None or spend == ANY_SPEND:
+        return True
+    if not spend:
+        return False
+    kind, types = spend
+    rx = {"cast": r"\bcast (?:an? )?(\w+) spells?\b", "ability": r"\bactivate (?:an ability|abilities) of (?:an? )?(\w+) (?:sources?|permanents?)\b"}[kind]
+    return any((w[3:].capitalize() not in types) if w.startswith("non") else (w.capitalize() in types) for w in re.findall(rx, limit))
 
 
 STATION_KEYWORDS = ("Flying", "Vigilance", "Trample", "Haste", "First strike", "Double strike", "Deathtouch", "Lifelink",
@@ -934,32 +986,39 @@ class VirtualPlayer:
         key = STEP_KEY[0]() if STEP_KEY[0] else None
         if rec.get("key") != key or rec.get("turn") != self.turn:
             return []
-        return [x for x in rec["items"] if any(p.id == x["id"] and p.tapped for p in self.battlefield)]
+        return [{"id": x["id"], "color": x["color"]} for x in rec["items"] if any(p.id == x["id"] and p.tapped for p in self.battlefield)]
 
     def swap_payment(self, from_ref, to_ref) -> list[str]:
         """Untap a source the engine tapped to pay for something in this step, and tap another untapped source of mine that makes the same mana
         instead: every mana the first paid, the second can make (a colour for a coloured pip, anything for generic). Nothing else is ever untapped."""
         a, b = self.perm(from_ref), self.perm(to_ref)
         items = [x for x in self.paid_now() if x["id"] == a.id]
+        spent_on = next((x.get("for") for x in (self.__dict__.get("paid") or {}).get("items", []) if x["id"] == a.id), None)   # (limited mana)
         if not items:
             raise IllegalAction(f"{self.shown(a)} didn't pay for anything in this step: only a source the table tapped for a payment just now can be swapped")
         if a is b:
             raise IllegalAction("that's the same source")
-        offers = [cols for src, cols in self.sources() if src is b]
-        if not offers:
+        usable = lambda sp: [[m[1] for m in ab["mana"]] for abs_ in self.source_options({b.id}, sp) for ab in abs_]
+        if not usable(ANY_SPEND):
             raise IllegalAction(f"{self.shown(b)} can't make mana right now (tapped, or not a mana source)")
         need = sorted(items, key=lambda x: x["color"] is None)   # coloured pips first, then generic
-        left = list(offers)
-        for x in need:
-            hit = next((o for o in left if x["color"] is None or x["color"] in o), None)
-            if hit is None:
-                what = "{" + x["color"] + "}" if x["color"] else "that much mana"
-                raise IllegalAction(f"{self.shown(b)} can't make {what}, which {self.shown(a)} paid: the payment would not be legal. Nothing changed")
-            left.remove(hit)
+        what = "that much mana"
+        for offers in usable(spent_on):            # one tap, one of its abilities: it must make everything the first paid
+            left = list(offers)
+            for x in need:
+                hit = next((o for o in left if x["color"] is None or x["color"] in o), None)
+                if hit is None:
+                    what = "{" + x["color"] + "}" if x["color"] else "that much mana"
+                    break
+                left.remove(hit)
+            else:
+                break
+        else:
+            raise IllegalAction(f"{self.shown(b)} can't make {what}, which {self.shown(a)} paid: the payment would not be legal. Nothing changed")
         a.tapped = False
         self.spend([b])
         rec = self.__dict__["paid"]
-        rec["items"] = [x for x in rec["items"] if x["id"] != a.id] + [{"id": b.id, "color": x["color"]} for x in items]
+        rec["items"] = [x for x in rec["items"] if x["id"] != a.id] + [{"id": b.id, "color": x["color"], "for": spent_on} for x in items]
         return [f"I pay with {self.shown(b)} instead of {self.shown(a)}: {self.shown(a)} untaps."]
 
     # ── surveil / scry: look at the top N, put any number away (graveyard / bottom), the rest back on top IN ANY ORDER ──
@@ -1118,6 +1177,14 @@ class VirtualPlayer:
                         continue
                     pw, tg = pw + int(m.group(2)), tg + int(m.group(3))
         return pw + p.temp[0], tg + p.temp[1]
+
+    def mana_menu(self, p: Perm) -> list | None:
+        """For a page, when p has a mana ability it was given: every ability it may use, [{"add": [colours per mana], "by": the giver's name or
+        None, "only": what its mana is limited to}]. None: nothing was given to it (its own card says what it makes)."""
+        abs_ = self.mana_abilities(p)
+        if not any(a["by"] for a in abs_):
+            return None
+        return [{"add": [m[1] for m in a["mana"]], "by": self.shown(a["by"]) if a["by"] else None, "only": a["limit"]} for a in abs_]
 
     def mana_tap_refusal(self, p: Perm) -> str | None:
         """Why this permanent can't be tapped for mana right now (None: it can). A creature's {T} abilities, its mana abilities too, wait
@@ -1319,7 +1386,7 @@ class VirtualPlayer:
             rec = self.__dict__.get("paid") or {}
             if rec.get("key") != key or rec.get("turn") != self.turn:
                 rec = {"key": key, "turn": self.turn, "items": []}
-            rec["items"] += [{"id": src.id, "color": col} for src, col in plan["assign"] if src.id >= 0 and src in self.battlefield
+            rec["items"] += [{"id": src.id, "color": col, "for": plan.get("spend")} for src, col in plan["assign"] if src.id >= 0 and src in self.battlefield
                              and not (src.token and src.name.startswith("Treasure"))]
             self.__dict__["paid"] = rec
         for pm in {id(x_): x_ for x_ in pay}.values():
@@ -3247,46 +3314,125 @@ class VirtualPlayer:
         return p.name + (" [tapped]" if p.tapped else "")
 
     # ── mana ──────────────────────────────────────────────────────────────────────────────
-    def sources(self, only=None):
-        """One entry per mana it can make now: (the permanent that gets tapped, colours). A land
-        enchanted by a mana Aura (Fertile Ground, Utopia Sprawl, Wild Growth, Overgrowth) makes its
-        own mana PLUS the Aura's — found in the rehearsal, where the engine said 2 mana and the
-        table had 3."""
-        out, filters = [], []
-        for p in self.battlefield:
-            if p.tapped or p.attached_to is not None or p.face_down:   # a face-down 2/2 has no mana ability (and counting it tells an opponent what it is)
+    def mana_grants(self) -> list:
+        """[(the permanent giving it, "Other" only, creature word or None, the quoted ability)] for every mana ability my permanents give creatures."""
+        out = []
+        for src in self.battlefield:
+            if src.face_down:
                 continue
-            text = re.sub(r'"[^"]*"', "", p.card.get("text") or "")   # (David and Carol make a land that taps for mana: they don't)
-            if p.is_("Creature") and p.sick:
+            for line in active_text(src.card, src.charge).split("\n"):
+                m = MANA_GRANT_RX.match(line.strip())
+                if m:
+                    out.append((src, bool(m.group(1)), m.group(2), m.group(3)))
+        return out
+
+    def granted_abilities(self, p: Perm, grants: list | None = None) -> list:
+        """[(ability words, giver)] of the mana abilities other permanents give p right now: its Auras' (Careful Cultivation) and "creatures you
+        control have …" (Rok-Tahk). They go when the giver leaves: this is read from the battlefield every time."""
+        if not p.is_("Creature"):
+            return []
+        out = [(g, a) for a in self.battlefield if a.attached_to == p.id
+               for g in re.findall(r"\"(\{T\}: Add (?:\{[WUBRGC]\})+\.)\"", a.card.get("text") or "")]
+        for src, other, word, ability in self.mana_grants() if grants is None else grants:
+            if other and src is p:
                 continue
+            if word == "Token":
+                if not p.token:
+                    continue
+            elif word == "Nontoken":
+                if p.token:
+                    continue
+            elif word and (p.face_down or word not in [*p.types, *p.subtypes, *(p.card.get("supertypes") or [])]):   # (face down: no type but Creature)
+                continue
+            out.append((ability, src))
+        return out
+
+    def mana_abilities(self, p: Perm, grants: list | None = None) -> list:
+        """Every mana ability p has (tapped or not): [{"mana": [ManaSrc, one per mana], "by": the giver or None, "limit", "filter"}], the one that
+        makes the most first. One tap uses ONE of them."""
+        out = []
+        if p.attached_to is not None:
+            return out
+        text = re.sub(r'"[^"]*"', "", p.card.get("text") or "")   # (David and Carol make a land that taps for mana: they don't)
+        if not p.face_down:                                       # a face-down 2/2 has no mana ability of its own (and counting it tells an opponent what it is)
             if p.token and p.name.startswith("Treasure"):
-                out.append((p, COLORS))                      # sacrificed when it is spent (spend)
-                continue
-            if p.is_("Land") or "{T}: Add" in text or "{T}: add" in text:
-                cols = produced_colors(p.card)
-                if cols:
-                    if re.search(r"\{1\}, \{T\}: Add \{", text):     # Signets, filter lands: pay {1}, get two
-                        filters.append((p, "".join(sorted(set(re.findall(r"\{([WUBRG])\}", text.split("{1}, {T}: Add", 1)[1])))) or "C"))
-                        continue
+                return [{"mana": [ManaSrc(p, COLORS)], "by": None, "limit": None, "filter": False}]
+            cols = produced_colors(p.card) if p.is_("Land") or "{T}: Add" in text or "{T}: add" in text else ""
+            if cols:
+                adds = [ln for ln in text.split("\n") if re.search(r"\bAdd\b", ln)]
+                limits = [spend_limit(ln) for ln in adds]
+                limit = limits[0] if limits and all(limits) else None
+                if re.search(r"\{1\}, \{T\}: Add \{", text):         # Signets, filter lands: pay {1}, get two
+                    c_ = "".join(sorted(set(re.findall(r"\{([WUBRG])\}", text.split("{1}, {T}: Add", 1)[1])))) or "C"
+                    out.append({"mana": [ManaSrc(p, c_, limit)], "by": None, "limit": limit, "filter": True})
+                else:
                     if re.search(r"Add X mana of any one colou?r, where X is the number of enchantments", text):
                         n = len(self.enchantments())                     # Sanctum Weaver
                     else:
                         n = mana_amount(p.card)
-                    out += [(p, cols)] * n
+                    mana = [ManaSrc(p, cols, limit)] * n
                     if p.is_("Land"):
-                        out += [(p, c) for c in self.aura_mana(p)]
-            # an Aura that grants "{T}: Add …" to its creature (Careful Cultivation)
-            if p.is_("Creature"):
-                for a in self.battlefield:
-                    if a.attached_to == p.id:
-                        for g in re.findall(r"\"\{T\}: Add ((?:\{[WUBRGC]\})+)\.\"", a.card.get("text") or ""):
-                            out += [(p, c) for c in re.findall(r"\{([WUBRGC])\}", g)]
-        out = [(fp, fp.card["mana"]) for fp in self.floating()] + out     # the pool's mana first: it empties when the step does, a land doesn't
-        if only is not None:                               # the player named which sources pay (the pool's mana is always spent first)
-            out = [e for e in out if e[0].id < 0 or e[0].id in only]
-            filters = [e for e in filters if e[0].id in only]
-        # net one each, but only if some other mana can pay the first {1} (Mossfire Valley alone makes nothing)
-        return out + filters if out else out
+                        mana += [ManaSrc(p, c) for c in self.aura_mana(p)]
+                    if mana:
+                        out.append({"mana": mana, "by": None, "limit": limit, "filter": False})
+        own = bool(out)
+        for ability, giver in self.granted_abilities(p, grants):
+            limit = spend_limit(ability)
+            fixed = re.match(r"\{T\}: Add ((?:\{[WUBRGC]\})+)(?:\.|$)", ability)
+            if fixed:
+                each = re.findall(r"\{([WUBRGC])\}", fixed.group(1))
+            else:
+                cols = produced_colors({"text": ability})
+                k = re.search(r"Add (one|two|three) mana", ability)
+                each = [cols] * ({"one": 1, "two": 2, "three": 3}[k.group(1)] if k else 1) if cols else []
+            if not each:
+                continue
+            last = not own and giver.attached_to is None
+            mana = [ManaSrc(p, c, limit, last) for c in each]
+            if p.is_("Land"):
+                mana += [ManaSrc(p, c) for c in self.aura_mana(p)]
+            out.append({"mana": mana, "by": giver, "limit": limit, "filter": False})
+
+        def covers(a, b):                                  # everything b can pay, a can too
+            if a["filter"] != b["filter"] or a["limit"] not in (None, b["limit"]):
+                return False
+            left = sorted((m[1] for m in a["mana"]), key=len)
+            for want in sorted((m[1] for m in b["mana"]), key=len, reverse=True):
+                hit = next((x for x in left if set(want) <= set(x)), None)
+                if hit is None:
+                    return False
+                left.remove(hit)
+            return True
+        keep: list = []
+        for ab in sorted(out, key=lambda a: -len(a["mana"])):
+            if not any(covers(k_, ab) for k_ in keep):
+                keep.append(ab)
+        return keep
+
+    def source_options(self, only=None, spend=ANY_SPEND) -> list:
+        """[the abilities usable now] per untapped permanent that can make mana this payment may use. A creature waits while it is summoning sick
+        unless it has haste (mana_tap_refusal)."""
+        out, grants = [], self.mana_grants()
+        for p in self.battlefield:
+            if p.tapped or (only is not None and p.id not in only) or self.mana_tap_refusal(p):
+                continue
+            abs_ = [a for a in self.mana_abilities(p, grants) if mana_allowed(a["limit"], spend)]
+            if abs_:
+                out.append(abs_)
+        return out
+
+    def _flat_sources(self, picked: list) -> list:
+        """The pool's mana first (it empties when the step does, a land doesn't), then each permanent's chosen ability; filters last, and only if
+        some other mana can pay their first {1} (Mossfire Valley alone makes nothing)."""
+        out = [ManaSrc(fp, fp.card["mana"]) for fp in self.floating()] + [m for a in picked if not a["filter"] for m in a["mana"]]
+        return out + [m for a in picked if a["filter"] for m in a["mana"]] if out else out
+
+    def sources(self, only=None, spend=ANY_SPEND):
+        """One entry per mana it can make now: (the permanent that gets tapped, colours). A land
+        enchanted by a mana Aura (Fertile Ground, Utopia Sprawl, Wild Growth, Overgrowth) makes its
+        own mana PLUS the Aura's — found in the rehearsal, where the engine said 2 mana and the
+        table had 3. A permanent with two mana abilities counts the one that makes more."""
+        return self._flat_sources([abs_[0] for abs_ in self.source_options(only, spend)])
 
     def missing_color(self):
         """The commander colour its mana makes least of — what a "choose a color" land Aura names."""
@@ -3318,19 +3464,19 @@ class VirtualPlayer:
                 extra += [c for c in re.findall(r"\{([WUBRGC])\}", what)] or ["G"]
         return extra
 
-    def plan_payment(self, mana_cost: str, extra_generic=0, only=None):
+    def plan_payment(self, mana_cost: str, extra_generic=0, only=None, spend=None):
         """A set of sources that pays the cost, or None. Coloured pips first from the sources that make the FEWEST colours (keep flexible lands for
         later), then generic from the rest. Among the payments that work it prefers the one that leaves the OTHER cards in this hand castable
         (smart_payment); whether a cost CAN be paid never depends on that, and a payment the caller named (`only`) is never changed."""
-        got = self._plan_payment(mana_cost, extra_generic, only)
+        got = self._plan_payment(mana_cost, extra_generic, only, spend=spend)      # spend (spend_on): what limited mana may be used for
         if got is None:
             return None
-        if only is None and not probing():
-            got = self.smart_payment(mana_cost, extra_generic, got)
-        self.__dict__["_plan"] = {"pay": got[0], "assign": got[1]}
+        if only is None and not probing() and not getattr(_PAY_FIRST, "ids", None):
+            got = self.smart_payment(mana_cost, extra_generic, got, spend)
+        self.__dict__["_plan"] = {"pay": got[0], "assign": got[1], "spend": spend}
         return got[0]
 
-    def _plan_payment(self, mana_cost: str, extra_generic=0, only=None, srcs=None, order=None):
+    def _plan_payment(self, mana_cost: str, extra_generic=0, only=None, srcs=None, order=None, spend=None):
         """The payment itself: (sources used, [(source, colour paid or None)]) or None. srcs: the sources to choose from (default: all it can tap);
         order: a sort key for who is tapped first among the sources that fit (default: single-colour, single-mana ones first)."""
         hybrids = re.findall(r"\{([^}/]+)/([^}/]+)\}", mana_cost or "")
@@ -3339,15 +3485,29 @@ class VirtualPlayer:
             parts = re.split(r"\{[^}/]+/[^}/]+\}", mana_cost)
             for pick in itertools.product(*hybrids):
                 plain = "".join(a_ + ("{" + h_ + "}" if h_ else "") for a_, h_ in zip(parts, [*pick, ""]))
-                got = self._plan_payment(plain, extra_generic, only, srcs, order)
+                got = self._plan_payment(plain, extra_generic, only, srcs, order, spend)
                 if got is not None:
                     return got
             return None
         generic, pips = parse_cost(mana_cost)
         generic = max(0, generic + extra_generic)
-        srcs = self.sources(only) if srcs is None else srcs
-        assign: list = []                                   # (source, the colour it paid or None for generic): what a later swap must still match
+        if srcs is None:                                   # a permanent with two mana abilities uses one of them: try each
+            for picked in islice(product(*self.source_options(only, spend)), 128):
+                got = self._plan_payment(mana_cost, extra_generic, only, self._flat_sources(picked), order, spend)
+                if got is not None:
+                    return got
+            return None
+        srcs = [e for e in srcs if mana_allowed(getattr(e, "limit", None), spend)]
         yields = Counter(e[0].id for e in srcs)                  # how much mana one tap of each permanent makes
+        prefer = getattr(_PAY_FIRST, "ids", None) or frozenset()
+        late = lambda s: getattr(s, "granted", False)           # a creature that makes mana only because it was given the ability
+        if order is None and (prefer or any(late(s) for s in srcs)):
+            for key in (lambda s: (s[0].id not in prefer, late(s), len(s[1]), yields[s[0].id]), lambda s: (len(s[1]), yields[s[0].id])):
+                got = self._plan_payment(mana_cost, extra_generic, only, srcs, key, spend)
+                if got is not None:
+                    return got
+            return None
+        assign: list = []                                   # (source, the colour it paid or None for generic): what a later swap must still match
         pool = sorted(srcs, key=order or (lambda s: (len(s[1]), yields[s[0].id])))   # coloured pips from single-colour, then single-mana, sources first
         used = []
         # A land with a mana Aura is ONE tap for TWO mana: once it is tapped for one, its other mana
@@ -3383,8 +3543,12 @@ class VirtualPlayer:
                 by_perm: dict[int, list] = {}
                 for e in pool:
                     by_perm.setdefault(e[0].id, []).append(e)
-                fits_ = [g for g in by_perm.values() if len(g) <= owed]
-                grp = max(fits_, key=lambda g: (len(g), -len(g[0][1]))) if fits_ else min(by_perm.values(), key=len)
+                groups = list(by_perm.values())
+                first = [g for g in groups if g[0][0].id in prefer]
+                plain = [g for g in groups if not late(g[0])]
+                groups = first or (plain if sum(len(g) for g in plain) >= owed else groups)
+                fits_ = [g for g in groups if len(g) <= owed]
+                grp = max(fits_, key=lambda g: (len(g), -len(g[0][1]))) if fits_ else min(groups, key=len)
                 s = grp[0]
             else:
                 return None
@@ -3393,7 +3557,7 @@ class VirtualPlayer:
             assign.append((s[0], None))
         return used, assign
 
-    def smart_payment(self, mana_cost: str, extra_generic, base):
+    def smart_payment(self, mana_cost: str, extra_generic, base, spend=None):
         """Of the payments that work, the one that leaves this hand's OTHER cards castable (Pet Sehlat was paid with both Swamps and a Plains, and the
         two Plains left could no longer cast Tal Shiar Operative). `base` is the plain payment; candidates are built from valid payments only, so the
         answer is always one that pays; ties keep the plain one. Deterministic: no randomness, a fixed order of candidates."""
@@ -3406,7 +3570,8 @@ class VirtualPlayer:
                 continue
             if c["name"] not in [o[0]["name"] for o in others]:
                 others.append((c, -self.auto_discount(c)))
-        others = [o for o in others if self._plan_payment(o[0].get("manaCost") or "", o[1]) is not None]      # castable at all with everything untapped
+        pays = lambda c: spend_on("cast", c)
+        others = [o for o in others if self._plan_payment(o[0].get("manaCost") or "", o[1], spend=pays(o[0])) is not None]      # castable at all with everything untapped
         if not others:
             return base
         allsrc = self.sources()
@@ -3422,32 +3587,33 @@ class VirtualPlayer:
 
         def score(got):
             rest = [e for e in rest_of(got[0]) if e[0].id >= 0]
-            alone = sum(1 for c, d in others if self._plan_payment(c.get("manaCost") or "", d, srcs=rest) is not None)
+            alone = sum(1 for c, d in others if self._plan_payment(c.get("manaCost") or "", d, srcs=rest, spend=pays(c)) is not None)
             together, left = 0, list(rest)
             for c, d in sorted(others, key=lambda o: (parse_cost(o[0].get("manaCost") or "")[0] + sum(parse_cost(o[0].get("manaCost") or "")[1].values()), o[0]["name"])):
-                g = self._plan_payment(c.get("manaCost") or "", d, srcs=left)
+                g = self._plan_payment(c.get("manaCost") or "", d, srcs=left, spend=pays(c))
                 if g is not None:
                     together += 1
                     ids = {q.id for q in g[0]}
                     left = [e for e in left if e[0].id not in ids]
             cols = len({k for e in rest for k in e[1]} & need_cols)
             tapped = [e for e in allsrc if e[0] in got[0]]
-            return (alone, together, cols, -sum(useful(e) for e in tapped), sum(copies[e[0].name] for e in tapped))
+            creatures = len({e[0].id for e in allsrc if e.granted and e[0] in got[0]})      # (a granted-mana creature stays free to fight)
+            return (alone, together, -creatures, cols, -sum(useful(e) for e in tapped), sum(copies[e[0].name] for e in tapped))
 
         cands = [base]
         ordered = sorted(others, key=lambda o: (parse_cost(o[0].get("manaCost") or "")[0] + sum(parse_cost(o[0].get("manaCost") or "")[1].values()), o[0]["name"]))
         for seq in [[o] for o in ordered] + [ordered, ordered[::-1]]:
             keep, left = [], list(allsrc)
             for c, d in seq:                                # reserve what these cards need, then pay from the rest
-                g = self._plan_payment(c.get("manaCost") or "", d, srcs=left)
+                g = self._plan_payment(c.get("manaCost") or "", d, srcs=left, spend=pays(c))
                 if g is not None:
                     ids = {q.id for q in g[0]}
                     keep.append(ids)
                     left = [e for e in left if e[0].id not in ids]
-            got = self._plan_payment(mana_cost, extra_generic, srcs=left)
+            got = self._plan_payment(mana_cost, extra_generic, srcs=left, spend=spend)
             if got is not None:
                 cands.append(got)
-        got = self._plan_payment(mana_cost, extra_generic, order=lambda s: (useful(s), -copies[s[0].name], len(s[1]), s[0].id))      # (taps what the hand does not need first)
+        got = self._plan_payment(mana_cost, extra_generic, order=lambda s: (s.granted, useful(s), -copies[s[0].name], len(s[1]), s[0].id), spend=spend)      # (taps what the hand does not need first)
         if got is not None:
             cands.append(got)
         best = base
@@ -3504,11 +3670,11 @@ class VirtualPlayer:
                 continue
             if guard_wipes and is_board_wipe(c) and self.creatures():
                 continue          # never wipe its own board: offered only when it has no creatures
-            pay = self.plan_payment(c.get("manaCost", ""), -self.auto_discount(c))
+            pay = self.plan_payment(c.get("manaCost", ""), -self.auto_discount(c), spend=spend_on("cast", c))
             if pay is not None:
                 out.append((f"cast {c['name']}", c, pay, False))
         if self.cmdr_in_zone and self.commander is not None:
-            pay = self.plan_payment(self.commander["manaCost"], 2 * self.cmdr_casts)
+            pay = self.plan_payment(self.commander["manaCost"], 2 * self.cmdr_casts, spend=spend_on("cast", self.commander))
             if pay is not None:
                 out.append((f"cast your commander {self.commander['name']}", self.commander, pay, True))
         return out
@@ -3525,7 +3691,7 @@ class VirtualPlayer:
                     continue
             elif "Aura" in (c.get("subtypes") or []) and not self.aura_targets(c):
                 continue
-            pay = self.plan_payment(c.get("manaCost", ""), -self.auto_discount(c) + self.exile_tax(c))
+            pay = self.plan_payment(c.get("manaCost", ""), -self.auto_discount(c) + self.exile_tax(c), spend=spend_on("cast", c))
             if pay is not None:
                 out.append((f"cast {c['name']} from exile", c, pay, False))
         return out
@@ -4349,7 +4515,7 @@ def _manual(cls):
             c = self.top_cast_card(self.library[-1]["name"] if self.library else "")
         except IllegalAction:
             return None
-        pay = self.plan_payment(c.get("manaCost", ""), -self.auto_discount(c))
+        pay = self.plan_payment(c.get("manaCost", ""), -self.auto_discount(c), spend=spend_on("cast", c))
         return None if pay is None else (c, pay)
 
     def hand_or_exile(self, name, from_exile=False):
@@ -4494,7 +4660,7 @@ def _manual(cls):
                 raise IllegalAction(f"{self.shown(cre)} is not a creature: Beam me up returns a creature you control. Nothing was paid")
             if any(a_.attached_to == cre.id and "can't be beamed up" in (a_.card.get("text") or "") for a_ in self.battlefield):
                 raise IllegalAction(f"{self.shown(cre)} can't be beamed up")
-            pay = self.plan_payment(cost)
+            pay = self.plan_payment(cost, spend=spend_on("cast", c))
             if pay is None:
                 raise IllegalAction(f"can't pay {cost} to beam it up (untapped sources: {', '.join(p.name for p, _ in self.sources()) or 'none'})")
             self.graveyard.remove(c)
@@ -4547,7 +4713,7 @@ def _manual(cls):
                 raise IllegalAction(f"{self.shown(kick_victim)} is what you sacrifice to kick {c['name']}: it can't also be its target. "
                                     "Name another target, or sacrifice something else. Nothing was paid")
         cost_ = (c.get("manaCost", "") or "") + (kick[1] if kick and kick[0] == "mana" else "")
-        pay = self.plan_payment(cost_, extra, only=only)
+        pay = self.plan_payment(cost_, extra, only=only, spend=spend_on("cast", c))
         if pay is None and only is not None:
             raise IllegalAction(f"those sources can't pay {c.get('manaCost')}{f' + {extra}' if extra > 0 else ''} between them "
                                 f"(untapped sources: {', '.join(f'#{p.id} {p.name}' for p, _ in self.sources() if p.id >= 0) or 'none'}). Nothing was paid")
@@ -5238,7 +5404,7 @@ def _manual(cls):
         fc = face_cost(c)
         if not fc:
             raise IllegalAction(f"{c['name']} has no disguise or morph: it can't be cast face down")
-        pay = self.plan_payment("{3}")
+        pay = self.plan_payment("{3}", spend=("cast", ("Creature",)))
         if pay is None:
             raise IllegalAction("can't pay {3} to cast it face down")
         self.spend(pay)
@@ -5393,7 +5559,7 @@ def _manual(cls):
             for q, _ in was:
                 q.tapped = True                            # as `activate` does: the source and what it taps can't also pay for it
             try:
-                ok = self.plan_payment(mana, -discount) is not None
+                ok = self.plan_payment(mana, -discount, spend=spend_on("ability", {} if p.face_down else p)) is not None
                 words = self.mana_words()                  # (counted without the source itself: its {T} is part of the cost)
             finally:
                 for q, t_ in was:
@@ -5427,7 +5593,7 @@ def _manual(cls):
                     only = ACT_ONLY.search(eff)
                     eff = eff[:only.start()].strip() if only else eff
                     out.append({"zone": zone, "name": c["name"], "cost": m.group(1), "how": m.group(2), "effect": eff, "sorcery": bool(only and "sorcery" in only.group(1).lower()),
-                                "payable": self.plan_payment(m.group(1)) is not None, "runs": self.can_run(eff, c["name"]),
+                                "payable": self.plan_payment(m.group(1), spend=spend_on("ability", c)) is not None, "runs": self.can_run(eff, c["name"]),
                                 "slots": card_slots({"name": c["name"], "types": ["Instant"]}, eff) or None})
         return out
 
@@ -5445,7 +5611,7 @@ def _manual(cls):
         aimed = effect_shape(ab["effect"]) is not None
         if aimed and not aim and not self.__dict__.get("asks"):
             raise IllegalAction("this ability needs a target: targets [{\"at\": SEAT, \"ref\": \"#id\"}]. Nothing was paid")
-        pay = self.plan_payment(ab["cost"])
+        pay = self.plan_payment(ab["cost"], spend=spend_on("ability", next((x for x in [*self.graveyard, *self.hand] if x["name"] == ab["name"]), {})))
         if pay is None:
             raise IllegalAction(f"can't pay {ab['cost']} (untapped sources: {', '.join(p.name for p, _ in self.sources()) or 'none'})")
         cards = self.graveyard if zone == "graveyard" else self.hand
@@ -5531,7 +5697,7 @@ def _manual(cls):
             raise IllegalAction(f"{self.shown(cre)} is not a creature: Equipment goes on a creature you control")
         if gear.attached_to == cre.id:
             raise IllegalAction(f"{gear.name} is already on {self.shown(cre)}. Nothing was paid")
-        pay = self.plan_payment(cost)
+        pay = self.plan_payment(cost, spend=spend_on("ability", gear))
         if pay is None:
             raise IllegalAction(f"can't pay {cost} to equip {gear.name} (untapped sources: {', '.join(p.name for p, _ in self.sources()) or 'none'})")
         self.spend(pay)
@@ -5613,7 +5779,7 @@ def _manual(cls):
         cost = cycle_cost(c)
         if not cost:
             raise IllegalAction(f"{c['name']} has no landcycling")
-        pay = self.plan_payment(cost)
+        pay = self.plan_payment(cost, spend=spend_on("ability", c))
         if pay is None:
             raise IllegalAction(f"can't pay {cost} to cycle {c['name']} (untapped sources: {', '.join(p.name for p, _ in self.sources()) or 'none'})")
         self.spend(pay)
@@ -5854,7 +6020,7 @@ def _manual(cls):
             src.tapped = True                              # so the payment below cannot use the source as a mana source
         for p_ in tapped_for:
             p_.tapped = True                               # (so the payment below can't also use them as mana sources)
-        pay = self.plan_payment(mana, extra) if mana else []
+        pay = self.plan_payment(mana, extra, spend=spend_on("ability", {} if src.face_down else src)) if mana else []
         if pay is None:
             if tap:
                 src.tapped = False
@@ -6041,13 +6207,13 @@ def brain_view(p: VirtualPlayer) -> dict:
                   "text": c.get("text"), "pt": f"{c['power']}/{c['toughness']}" if c.get("power") else None,
                   "castable_now": c["name"] in castable, "land": "Land" in c["types"],
                   "wipe": is_board_wipe(c),            # it hits every board, the caster's too (a bot keeps it while it has creatures)
-                  "face_down_castable": bool(face_cost(c)) and p.plan_payment("{3}") is not None,
+                  "face_down_castable": bool(face_cost(c)) and p.plan_payment("{3}", spend=("cast", ("Creature",))) is not None,
                   "face_up_cost": " ".join(face_cost(c)) if face_cost(c) else None,
                   "slots": (None if modal_options(c) and ("Instant" in c["types"] or "Sorcery" in c["types"]) else card_slots(c)) or None,
                   "mode_slots": ([card_slots(c, m_) for m_ in (modal_options(c) or (0, []))[1]] if modal_options(c) and ("Instant" in c["types"] or "Sorcery" in c["types"]) else None),
                   "cycle_cost": cycle_cost(c),
                   "kicker": (lambda k: {"kind": k[0], "cost": k[1], "payable": k[0] == "sac" and any(q.is_("Artifact") or q.is_("Creature") for q in p.battlefield)
-                             or k[0] == "mana" and p.plan_payment((c.get("manaCost") or "") + k[1], -p.auto_discount(c)) is not None})(kicker_of(c)) if kicker_of(c) else None,
+                             or k[0] == "mana" and p.plan_payment((c.get("manaCost") or "") + k[1], -p.auto_discount(c), spend=spend_on("cast", c)) is not None})(kicker_of(c)) if kicker_of(c) else None,
                   "shock_land": bool(re.search(r"As this land enters, you may pay \d+ life", c.get("text") or "")),
                   # for Auras: exactly where it may go ("#id name"), or "an opponent's permanent"
                   "aura_targets": p.aura_targets_for_page(c)
@@ -6062,6 +6228,7 @@ def brain_view(p: VirtualPlayer) -> dict:
                         "pt": "%d/%d" % p.stats(x) if x.is_("Creature") else None,
                         "charge": x.charge, "station_at": station_threshold(x.card), "station_top": station_top(x.card), "has_station": has_station(x.card),
                         "lore": x.lore, "quest": x.quest, "counters": x.counters, "stun": x.stun, "damage": x.damage, "promo": x.promo, "keywords": p.kws(x, my_turn=True),
+                        "mana": p.mana_menu(x),
                         "equip_cost": equip_cost(x.card) if is_equipment(x.card) else None,
                         "attached_names": [p.shown(a) for a in p.battlefield if a.attached_to == x.id],
                         "no_block": x.no_block_turn == p.turn,
@@ -6073,7 +6240,7 @@ def brain_view(p: VirtualPlayer) -> dict:
                         "text": x.card.get("text") or ""} for x in p.battlefield],
         "mana_sources": [f"{s.name} ({cols})" for s, cols in p.sources()],
         "land_played": p.land_played,
-        "beam_cards": [{"name": c["name"], "cost": beam_cost(c), "type": c.get("type"), "text": c.get("text"), "payable": p.plan_payment(beam_cost(c)) is not None,
+        "beam_cards": [{"name": c["name"], "cost": beam_cost(c), "type": c.get("type"), "text": c.get("text"), "payable": p.plan_payment(beam_cost(c), spend=spend_on("cast", c)) is not None,
                         "instant": "Instant" in c["types"], "slots": card_slots(c) or None}
                        for c in {c_["name"]: c_ for c_ in p.graveyard}.values() if beam_cost(c)],
         # the cards it may play from exile, shaped like the hand's (the page and a bot treat them alike), with when the window closes

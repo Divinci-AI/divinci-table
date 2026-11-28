@@ -78,10 +78,15 @@ def classify_line(card: dict, line: str, lines: list[str], i: int) -> tuple[str,
     if re.match(r"Ward\b", l_):
         return ("keyword: Ward", "manual")
     # lands and mana
+    if player.MANA_GRANT_RX.match(l_):          # Rok-Tahk, Ambulatory Reactor: the creatures it names tap for it (restricted mana kept to its use)
+        limit = player.spend_limit(l_)
+        known = limit is None or any(player.mana_allowed(limit, (k, (t,))) for k in ("cast", "ability") for t in ("Artifact", "Creature", "Instant", "Sorcery"))
+        return ("granted mana ability", "handled" if known else "announced")
     if re.fullmatch(r"\{T\}: Add .+", l_) and "only" not in l_:
         return ("mana ability", "handled")
     if re.match(r"\{T\}: Add ", l_):
-        return ("mana ability (restricted spend)", "announced")
+        known = any(player.mana_allowed(player.spend_limit(l_), (k, (t,))) for k in ("cast", "ability") for t in ("Artifact", "Creature", "Instant", "Sorcery"))
+        return ("mana ability (restricted spend)", "handled" if known else "announced")
     if l_ == "This land enters tapped.":
         return ("land enters tapped", "handled")
     if re.match(r"This land enters tapped unless you control", l_):

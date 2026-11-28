@@ -311,6 +311,7 @@ async function call(method, path, body) {
 }
 async function act(action, body = {}) {
   $("err").textContent = "";
+  if (payFirst.length && action !== "tap" && action !== "untap") { body = { ...body, pay_first: payFirst }; payFirst = []; }
   for (let i = 0; i < 20; i++) {                        // my turn walks its steps: wait while the others pass
     const { ok, code, d } = await call("POST", "/api/brain/" + action, { seat: me(), ...body });
     if (!ok && (d.stale || /^stale pass/i.test(d.error || ""))) {    // the table moved on since the list was read: read it again, no error (nothing was done)
@@ -360,6 +361,16 @@ async function load() {
     $("who").textContent = code === 403 ? `${me()} isn't a virtual-deck seat at this table (or this device's key is old: claim again).` : d.error; S = null; draw(); return; }
   S = d; draw();
 }
+// Mana tapped into the page's pool is given back before the table pays, so a "needs {G}" worked out while those sources are tapped is no refusal
+// yet (as for Equip, equip.js): the buttons stay pressable, and the table checks the cost again when asked.
+function pooledCanPay() {
+  poolLoad(); if (!S || !MPOOL.items.length) return;
+  const short = w => /^needs \{/.test(w || "");
+  for (const c of [...(S.hand || []), ...(S.exile_playable || [])]) { if (!c.castable_now && short(c.why_not)) { c.castable_now = true; c.can_cast = true; c.why_not = null; }
+    if (c.cycle_can === false && short(c.cycle_why)) c.cycle_can = true; }
+  for (const p of S.permanents || []) for (const a of p.abilities || []) if (a.can === false && short(a.why_not)) { a.can = true; a.why_not = null; }
+  for (const a of S.zone_abilities || []) if (a.can === false && short(a.why_not)) { a.can = true; a.why_not = null; }
+}
 
 // ── surveil / scry from an "enters" trigger happen once: hide the button after it was used ──
 const effKey = () => "effused:" + (me() || "");
@@ -389,22 +400,36 @@ const poolKey = () => "mpool:" + (S && S.seat || "");
 const stepKey = () => (PH ? `${PH.player}|${PH.step}` : "");
 function poolLoad() { try { MPOOL = JSON.parse(localStorage.getItem(poolKey()) || '{"key":"","items":[]}'); } catch { MPOOL = { key: "", items: [] }; }
   if (MPOOL.key !== stepKey()) MPOOL = { key: stepKey(), items: [] };            // mana empties when the step ends
-  window.__manaPool = MPOOL.items.map(i => i.color); }
-function poolSave() { MPOOL.key = stepKey(); try { localStorage.setItem(poolKey(), JSON.stringify(MPOOL)); } catch {} window.__manaPool = MPOOL.items.map(i => i.color); }
+  window.__manaPool = MPOOL.items.flatMap(i => [...i.color]); }
+function poolSave() { MPOOL.key = stepKey(); try { localStorage.setItem(poolKey(), JSON.stringify(MPOOL)); } catch {} window.__manaPool = MPOOL.items.flatMap(i => [...i.color]); }
 function colorsOf(p) {                                         // what a source can make, from its text
+  if (p.mana) return [...new Set(p.mana.flatMap(a => a.add.join("").split("")))];     // (a mana ability another card gave it: the table's list)
   const t = (p.text || "").replace(/"[^"]*"/g, ""); if (/mana of any colou?r|any one colou?r/i.test(t)) return ["W", "U", "B", "R", "G"];
   const out = new Set(); for (const part of t.match(/Add ([^.]+)\./g) || []) for (const m of part.matchAll(/\{([WUBRGC])\}/g)) out.add(m[1]);
   for (const [b, c] of [["Plains", "W"], ["Island", "U"], ["Swamp", "B"], ["Mountain", "R"], ["Forest", "G"]]) if ((p.type || "").includes(b)) out.add(c);
   return [...out];
 }
-const isManaSrc = p => /\{T\}[^:]*: Add /.test((p.text || "").replace(/"[^"]*"/g, "")) || colorsOf(p).length > 0 && /\bLand\b/.test(p.type || "");
+const isManaSrc = p => !!p.mana || /\{T\}[^:]*: Add /.test((p.text || "").replace(/"[^"]*"/g, "")) || colorsOf(p).length > 0 && /\bLand\b/.test(p.type || "");
 // a creature's {T} abilities, mana included, wait while it is summoning sick (unless it has haste): the table refuses that tap too (for_mana)
 const MANA_SICK_WHY = "A creature's {T} abilities, mana abilities included, can't be used the turn it came under your control (unless it has haste).";
 const manaSick = p => isCreP(p) && !!p.sick && !(p.keywords || []).includes("Haste");
+const canTapMana = p => isManaSrc(p) && !manaSick(p);          // …so it is not offered as something to pay with either
+// one tap can make more than one mana (Rok-Tahk's GG): a source counts that many times when the page adds up what the chosen ones pay
+const manaUnits = p => { const cols = colorsOf(p).length ? colorsOf(p) : ["C"]; return Array(p.mana ? Math.max(...p.mana.map(a => a.add.length)) : 1).fill(cols); };
+// a given ability's buttons: "Tap for {G}{G}"; one with a choice of colour has a button per colour
+function manaButtons(p) {
+  if (!p.mana) return colorsOf(p).map(c => `<button data-mpool="${p.id}" data-color="${c}">Tap for {${c}}</button>`).join("");
+  const seen = new Set();
+  return p.mana.map(a => { const choice = a.add.some(x => x.length > 1), cols = choice ? [...new Set(a.add.join("").split(""))] : [null];
+    return cols.map(c => { const made = a.add.map(x => x.length > 1 ? c : x).join(""); if (seen.has(made + "|" + a.only)) return ""; seen.add(made + "|" + a.only);
+      return `<button data-mpool="${p.id}" data-color="${made}">Tap for ${made.split("").map(m => `{${m}}`).join("")}</button>`; }).join("") +
+      (a.by || a.only ? `<div class="sub">${a.by ? "From " + esc(a.by) + "." : ""}${a.only ? " Spend this mana only to " + esc(a.only) + "." : ""}</div>` : ""); }).join("");
+}
+let payFirst = [];                                              // what was in the pool when it was given back: the next action pays with those first
 async function poolTap(p, color) {
   if (tapBlockedByChoice(p)) return;                            // (B3) the table is waiting on my choice: a click taps nothing
   if (manaSick(p)) { $("err").textContent = `${p.name}: ${MANA_SICK_WHY}`; return; }
-  if (!(await act("tap", { ref: "#" + p.id, announce: true, for_mana: true }))) return;
+  if (!(await act("tap", { ref: "#" + p.id, announce: true, for_mana: true, ...(p.mana ? { given: true } : {}) }))) return;
   poolLoad(); MPOOL.items.push({ id: p.id, color, name: p.name }); poolSave(); window.TableSfx && TableSfx.fx("tap"); matSig = ""; draw(); offerUndo(p, "tap");
 }
 function untapRefused(p) {                                       // the table's own reason, where the player is looking (not only in the small line by the step buttons)
@@ -418,8 +443,9 @@ async function poolUndo(p) {
   poolLoad(); MPOOL.items = MPOOL.items.filter(i => i.id !== p.id); poolSave(); matSig = ""; draw(); offerUndo(p, "untap", was && was.color);
 }
 async function spendPool() {                                    // before a cast: return the pooled sources so the table's payment can tap them
-  poolLoad(); for (const it of MPOOL.items) await act("untap", { ref: "#" + it.id });
-  MPOOL.items = []; poolSave();
+  poolLoad(); const was = MPOOL.items.map(i => "#" + i.id);
+  for (const it of MPOOL.items) await act("untap", { ref: "#" + it.id });
+  MPOOL.items = []; poolSave(); payFirst = was;
 }
 // T12: an {X} spell asks for X (the table taps that much more, and the effect uses it)
 const xVals = {}, kickVals = {}; let xZeroArm = 0;
@@ -473,8 +499,8 @@ let payMode = "auto", payFor = "";                 // payFor: the card the choic
 const PAYCOL = { W: "#f4efc9", U: "#3a8fe0", B: "#5b4a63", R: "#e0523a", G: "#3f9d52", C: "#9aa3ab" };
 function payGroups() {
   const g = new Map();
-  for (const p of (S.permanents || []).filter(q => !q.tapped && !q.face_down && isManaSrc(q))) { const cols = colorsOf(p), key = p.name + "|" + cols.join("");
-    if (!g.has(key)) g.set(key, { key, name: p.name, cols, ids: [] }); g.get(key).ids.push(p.id); }
+  for (const p of (S.permanents || []).filter(q => !q.tapped && !q.face_down && canTapMana(q))) { const cols = colorsOf(p), key = p.name + "|" + cols.join("");
+    if (!g.has(key)) g.set(key, { key, name: p.name, cols, n: manaUnits(p).length, ids: [] }); g.get(key).ids.push(p.id); }
   return [...g.values()];
 }
 function costNeeds(cost) {                                     // {2}{G}{W/U} -> { generic, pips: [[allowed colours]] }; null when a symbol isn't understood
@@ -506,19 +532,20 @@ function payControl(c) {
   const ids = new Set(groups.flatMap(g => g.ids)); for (const id of [...payPick]) if (!ids.has(id)) payPick.delete(id);
   const choose = payFor === c.name && (payMode === "choose" || payPick.size > 0), n = costNeeds(c.cost);
   const head = `<div class="paywith"><span class="sub">Pay with:</span><button data-paymode="auto" data-payfor="${esc(c.name)}" class="${choose ? "" : "gold"}" aria-pressed="${!choose}">Auto</button><button data-paymode="choose" data-payfor="${esc(c.name)}" class="${choose ? "gold" : ""}" aria-pressed="${choose}">Choose lands</button></div>`;
-  if (!choose) return head + (tappedRows ? `<div class="sub" style="color:#ffb38f">Tapped, so not paying: ${esc((S.permanents || []).filter(q => q.tapped && !q.face_down && isManaSrc(q)).map(q => q.name).join(", "))}. "Choose lands" shows them.</div>` : "");
+  const spent = (S.permanents || []).filter(q => q.tapped && !q.face_down && isManaSrc(q) && !MPOOL.items.some(i => i.id === q.id));   // (the pool's own pay first)
+  if (!choose) return head + (spent.length ? `<div class="sub" style="color:#ffb38f">Tapped, so not paying: ${esc(spent.map(q => q.name).join(", "))}. "Choose lands" shows them.</div>` : "");
   const total = n ? n.generic + n.pips.length : null;
   const piles = groups.map(g => { const k = g.ids.filter(id => payPick.has(id)).length;
-    return `<div class="payg"><span class="payc">${pipHtml(g.cols.length > 2 ? ["★"] : g.cols)}</span><span class="payn"><b>${esc(g.name)}</b> <span class="t">×${g.ids.length}</span></span>
+    return `<div class="payg"><span class="payc">${pipHtml(g.cols.length > 2 ? ["★"] : g.cols)}</span><span class="payn"><b>${esc(g.name)}</b> <span class="t">×${g.ids.length}${g.n > 1 ? ` · ${g.n} mana each` : ""}</span></span>
       <button data-paygrp="${esc(g.key)}" data-payfor="${esc(c.name)}" data-d="-1" ${k ? "" : "disabled"} aria-label="one fewer ${esc(g.name)}">−</button><span class="payk">${k}</span><button data-paygrp="${esc(g.key)}" data-payfor="${esc(c.name)}" data-d="1" ${k < g.ids.length ? "" : "disabled"} aria-label="one more ${esc(g.name)}">+</button></div>`; }).join("");
-  const chosen = payPick.size, left = (S.permanents || []).filter(q => !q.tapped && !q.face_down && isManaSrc(q) && !payPick.has(q.id));
+  const chosen = payPick.size, left = (S.permanents || []).filter(q => !q.tapped && !q.face_down && canTapMana(q) && !payPick.has(q.id));
   let hint = "";
   if (!chosen) hint = `<div class="sub">Nothing chosen yet: the table picks. Tap + on the lands you want to pay with${total != null ? ` (it costs ${total})` : ""}.</div>`;
-  else { const enough = canPayFrom((S.permanents || []).filter(q => payPick.has(q.id)).map(q => colorsOf(q).length ? colorsOf(q) : ["C"]), c.cost);
+  else { const enough = canPayFrom((S.permanents || []).filter(q => payPick.has(q.id)).flatMap(manaUnits), c.cost);
     hint = enough === false ? `<div class="sub" style="color:#ffb38f">${chosen} chosen: not enough to pay ${esc(c.cost)}${total != null ? ` (needs ${total}, with the right colours)` : ""}.</div>`
       : `<div class="sub">${chosen} chosen to pay ${esc(c.cost)}.</div>`;
     if (enough !== false) { const others = [...new Map((S.hand || []).filter(h => !h.land && h.name !== c.name).map(h => [h.name, h])).values()];
-      const rem = left.map(q => colorsOf(q).length ? colorsOf(q) : ["C"]), ok = [], no = [];
+      const rem = left.flatMap(manaUnits), ok = [], no = [];
       for (const h of others) { const r = canPayFrom(rem, h.cost); (r === null ? no : r ? ok : no).push(h.name); }
       hint += others.length ? `<div class="sub" style="color:${ok.length ? "#9be3a6" : "#ffb38f"}">Still castable after this: ${ok.length ? esc(ok.join(", ")) : "nothing else in your hand"}${ok.length && no.length ? ` (not ${esc(no.join(", "))})` : ""}.</div>` : ""; } }
   return head + `<div class="paypiles">${piles}${tappedRows}${hint}</div>`;
@@ -551,7 +578,7 @@ let payPick = new Set(), paySig = "";
 let swapOpen = false, swapHtml = "";
 function drawPay() {
   const box = $("paypanel"); if (!box || !S) return;
-  const perms = S.permanents || [], srcs = perms.filter(p => !p.tapped && !p.face_down && isManaSrc(p)), paid = S.paid_this_step || [];
+  const perms = S.permanents || [], srcs = perms.filter(p => !p.tapped && !p.face_down && canTapMana(p)), paid = S.paid_this_step || [];
   const sig = JSON.stringify([srcs.map(p => p.id), [...payPick], paid]); if (sig === paySig) return; paySig = sig;
   const byId = {}; for (const x of paid) (byId[x.id] = byId[x.id] || []).push(x.color);
   swapHtml = Object.entries(byId).map(([id, cols]) => { const p = perms.find(q => String(q.id) === id); if (!p) return "";
@@ -1215,12 +1242,12 @@ document.addEventListener("pointercancel", () => {             // the browser to
 function matPopup(el, ev) {
   const p = (S.permanents || []).find(x => String(x.id) === el.dataset.mc); if (!p) return;
   const myTurn = !!(PH && PH.player === S.seat), ready = myTurn && canAttack(p);
-  const mana = /\{T\}[^:]*: Add /.test((p.text || "").replace(/"[^"]*"/g, ""));
+  const mana = !!p.mana || /\{T\}[^:]*: Add /.test((p.text || "").replace(/"[^"]*"/g, ""));
   const pop = $("matpop");
   pop.innerHTML = `<div class="nm">#${p.id} ${esc(p.face_down ? "Face-down" : p.name)}${p.pt ? " · " + esc(p.pt) : ""}</div><div class="sub" style="font-size:12px;max-height:120px;overflow:auto">${esc(p.text || p.type || "")}</div>` +
     (() => { poolLoad(); const pooled = MPOOL.items.some(i => i.id === p.id);
       if (mana && !p.tapped && manaSick(p)) return `<button disabled title="${esc(MANA_SICK_WHY)}">Can't add mana: summoning sick</button><div class="sub">${esc(MANA_SICK_WHY)}</div>`;
-      if (mana && !p.tapped) return colorsOf(p).map(c => `<button data-mpool="${p.id}" data-color="${c}">Tap for {${c}}</button>`).join("");
+      if (mana && !p.tapped) return manaButtons(p);
       if (mana && p.tapped && pooled) return `<button data-mpoolundo="${p.id}">Take it back from the pool</button>`;
       return p.tapped ? `<button data-tap="${p.id}">Untap</button>` : `<button data-tap="${p.id}">Tap</button>`; })() +
     (ready ? `<button data-atkt="${p.id}">${attackers.has(p.id) ? "Don't attack" : "Attack"}</button>` : myTurn && whyNoAttack(p) ? `<button disabled title="${esc(whyNoAttack(p))}">Can't attack: ${esc(whyNoAttack(p))}</button>` : "") +
@@ -1349,6 +1376,7 @@ function matEx(name) {
 }
 function draw() {
   if (!S) { $("hand").innerHTML = ""; $("field").innerHTML = ""; return; }
+  pooledCanPay();
   $("who").textContent = [S.seat, S.commander, `${S.library ?? "?"} cards in library`].filter(Boolean).join(" · ");
   $("mana").textContent = (S.mana_sources?.length ? "Mana: " + S.mana_sources.join(", ") : "No untapped mana") + " · Cast taps your lands for you: don't tap them first.";
   $("alert").innerHTML = alert ? `<div class="alert">${alert.html}</div>` : "";
@@ -1387,7 +1415,7 @@ function draw() {
       ${p.face_down ? `<span class="tag">really ${esc(p.name)}</span>` : ""}<div>
       ${ready ? `<label class="atkbox"><input type=checkbox data-atk="${p.id}" ${attackers.has(p.id) ? "checked" : ""}> attack${p.attack_needs_partner ? " (not alone)" : ""}</label>` : myTurn && whyNoAttack(p) ? `<span class="sub">can't attack: ${esc(whyNoAttack(p))}</span>` : ""}
       ${p.face_down && p.turn_up_cost ? `<button data-up="${p.id}">Turn face up (${esc(p.turn_up_cost)})</button>` : ""}
-      ${p.tapped ? `<button data-tap="${p.id}" title="your untap step, or undo your own tap in the same step">Untap</button>` : /\{T\}[^:]*: Add /.test(p.text || "") ? `<span class="tag" title="Cast taps it for you">mana · Cast taps it</span>` : `<button data-tap="${p.id}">Tap</button>`}
+      ${p.tapped ? `<button data-tap="${p.id}" title="your untap step, or undo your own tap in the same step">Untap</button>` : p.mana ? (manaSick(p) ? `<span class="sub">can't add mana yet: summoning sick</span>` : manaButtons(p)) : /\{T\}[^:]*: Add /.test(p.text || "") ? `<span class="tag" title="Cast taps it for you">mana · Cast taps it</span>` : `<button data-tap="${p.id}">Tap</button>`}
       ${(!p.face_down && p.has_station ? stationButtons(p) : "")}${equipButtons(p)}${equipOffers(p)}
       ${!p.face_down && /\bsurveil 1\b/i.test(p.text || "") && effOpen(p) ? `<button data-eff="surveil" data-src="${p.id}">Surveil 1</button>` : ""}
       ${!p.face_down && /\bscry 1\b/i.test(p.text || "") && effOpen(p) ? `<button data-eff="scry" data-src="${p.id}">Scry 1</button>` : ""}
