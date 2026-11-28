@@ -51,7 +51,8 @@
   .tbs .w{color:#f2b705}.tbs .m{color:#ffb38f}
   @media (max-width:520px){.tbs{justify-content:flex-start;font-size:12px;gap:6px}.tbs .tbd{width:6px;height:6px;margin-right:2px}
     .tbs .grp{flex-wrap:wrap;overflow-x:visible;gap:5px 6px;white-space:normal}.tbs button,.tbs a.tbs-a{padding:6px 12px;min-height:40px;max-width:100%;white-space:normal;text-align:left}}
-  @media (max-width:430px){.tb a .e,.tb .tb-who .e{display:none}.tb a[data-h="/log"]{display:none}}`;
+  @media (max-width:430px){.tb a .e,.tb .tb-who .e{display:none}.tb a[data-h="/log"]{display:none}}
+  @media (min-width:701px){.tb{flex-wrap:wrap}.tb .tb-lives{display:contents}}   /* long names wrap the bar, never off the page */`;
   document.head.appendChild(css);
   const bar = document.createElement("div");
   bar.className = "tb";
@@ -250,7 +251,8 @@
     sw.innerHTML = b("/stage", "🎭 Stage") + b("/xr", "🔮 Round table");
     document.body.appendChild(sw);
   }
-  const mount = () => { document.body.appendChild(bar); mountStrip(); mountFlavour(); refresh(); makeRoom(); setTimeout(makeRoom, 400); setTimeout(makeRoom, 1500); addEventListener("resize", makeRoom); };
+  const mount = () => { document.body.appendChild(bar); mountStrip(); mountFlavour(); refresh(); makeRoom(); setTimeout(makeRoom, 400); setTimeout(makeRoom, 1500); addEventListener("resize", makeRoom);
+    if (window.ResizeObserver) new ResizeObserver(() => makeRoom()).observe(bar); };       // the bar wraps when names are long: keep the room exact
 
   // ── "My page" shows when to act ──
   function refresh() {

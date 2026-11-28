@@ -1,7 +1,7 @@
 // The hand page says each thing once. No life / turn box under the heading: life is in the table's bars (and its owner changes it on the bottom
 // one), the turn and step are on the step row and the bottom bar, whose "waiting on" carries the pass clock. No graveyard / exile buttons where the
-// mat shows a pile that opens the same thing; they stay where there is no such pile (phones; the other players' piles at a table of three or more,
-// which share one spot). My own exile keeps its button at every size, even holding one card or with a card dragged over its pile. The title line has no empty field. A real server on a free port (never a live game's), a real browser.
+// mat shows a pile that opens the same thing (at a table of three or more, every player has piles of their own on the mat); they stay where there
+// is no such pile (phones). My own exile keeps its button at every size, even holding one card or with a card dragged over its pile. The title line has no empty field. A real server on a free port (never a live game's), a real browser.
 //   PW=/path/to/@playwright/test node table/tests/hand_rows_e2e.cjs        (SHOTS=<dir> also writes screenshots there)
 let chromium;
 try { ({ chromium } = require(process.env.PW || "@playwright/test")); }
@@ -170,15 +170,14 @@ async function shot(page, name) { if (!SHOTS) return; await page.evaluate(() => 
       check(!wide.errors.length && !phone.errors.length, "no page errors", [...wide.errors, ...phone.errors].join(" | "));
     });
     await table(["Ava", "Ben", "Cam"], browser, async t => {
-      console.log("three seats: the other players' mat piles share one spot, so their buttons stay");
+      console.log("three seats: every player has piles of their own on the mat");
       const wide = await t.open("Ava", 1400, 1000), phone = await t.open("Ava", 390, 844);
       await fillPiles(t);
       await sleep(5000);
       await saysItOnce(wide.page, "Ava", "desktop, three seats");
-      check(JSON.stringify(await shown(wide.page)) === JSON.stringify(["ex:Ava", ...allPiles(["Ben", "Cam"])].sort()), "desktop: buttons for the other two, and my exile", await shown(wide.page));
+      check(JSON.stringify(await shown(wide.page)) === JSON.stringify(["ex:Ava"]), "desktop: only my own exile still has a button", await shown(wide.page));
       await shot(wide.page, "three-desktop"); await shot(phone.page, "three-phone");
-      await opensAll(wide.page, ["Ava"], pile, "desktop, on the mat");
-      await opensAll(wide.page, ["Ben", "Cam"], button, "desktop");
+      await opensAll(wide.page, t.names, pile, "desktop, on the mat");
       await opensAll(phone.page, t.names, button, "phone");
       check(!wide.errors.length && !phone.errors.length, "no page errors", [...wide.errors, ...phone.errors].join(" | "));
     });

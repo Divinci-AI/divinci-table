@@ -225,6 +225,15 @@ body.fdragging.fdrop .canvas{outline-color:#6fd07a;background-color:#163c32}
 .canvas .mid{position:absolute;left:0;right:0;top:calc(41% - 20px);height:40px;display:flex;align-items:center;justify-content:center;gap:10px;
   border-top:1px dashed #d9b46a44;border-bottom:1px dashed #d9b46a44;color:#9fb0b0;font-size:13px;z-index:400}
 .canvas .tidy{position:absolute;right:10px;top:8px;z-index:450}.canvas .who{position:absolute;left:12px;font-size:13px;color:#cfdcdc;z-index:450}.canvas .who b{color:#f4dc9b}
+/* a table of three or more (.multi): a column for each of the other players (name, then their three piles in a strip, then their lands and
+   creatures), your own side as it always is, and "Tidy up" in the bottom corner. Nothing here applies to a table of two. */
+.canvas.multi>.mc:not(.bl){z-index:1}
+.canvas.multi .tidy{top:auto;bottom:4px}.canvas.multi .zl{white-space:nowrap}
+.canvas.multi .who{overflow-wrap:anywhere;line-height:17px}.canvas.multi .who.own{right:130px}
+.canvas.multi .col{position:absolute;top:4px;border-left:1px dashed #d9b46a33;pointer-events:none}
+.canvas.multi .pile.mini{width:var(--pw);height:40px;aspect-ratio:auto;font-size:13px;line-height:1.15;overflow:hidden}
+.canvas.multi .pile.mini small{font-size:9.5px}.canvas.multi .pile.mini .nm{display:none}
+.canvas.multi .lstack .cnt{right:auto;left:0;top:0;min-width:24px;min-height:22px;padding:1px 4px;font-size:11px}
 
 
 #stepbar{display:flex;flex-wrap:wrap;gap:3px;margin-top:8px;font:600 11px system-ui,sans-serif}
@@ -1062,7 +1071,8 @@ function mcard(p, mine) {
 }
 // default spots, as fractions of the canvas: the opponent mirrored on top, you below; piles left, artifacts and enchantments right
 const ZONES = { opp: { lands: 0.04, crea: 0.21, piles: 0.05, other: 0.05 }, me: { crea: 0.47, lands: 0.64, piles: 0.46, other: 0.46 } };
-const posKey = () => "matpos:" + (S && S.seat || "");
+let MULTI = false;                  // three or more players: the other players in columns (spots dragged there are saved apart from a two-player table's)
+const posKey = () => "matpos:" + (S && S.seat || "") + (MULTI ? ":table" : "");
 let POS = {}; try { POS = JSON.parse(localStorage.getItem(posKey()) || "{}"); } catch {}
 const savePos = () => { try { localStorage.setItem(posKey(), JSON.stringify(POS)); } catch {} };
 let matDrag = null, matJustDragged = false;
@@ -1087,6 +1097,28 @@ function placeAll(list, side, kind, W, H, cw, ch) {               // auto spots 
     out.push([p, x, y]);
   });
   return out;
+}
+// a row of one player's column (and your own rows at a table of three or more): from x0, never past x1. A tapped card's turned corners and a
+// pile of lands' whole width are counted; a row that is too long is squeezed, the cards overlapping more, each keeping an edge to click.
+function packRow(list, x0, x1, y, cw, ch) {
+  const over = (ch - cw) / 2, gap = cw * 0.12, room = x1 - x0;
+  const measure = p => { const lead = p.tapped ? over : 0, right = p.stack ? Math.max(cw + lead, p.span + 6) : cw + lead; return { p, lead, w: lead + right }; };
+  const narrow = (p, max) => { if (p.stack && p.step > max) { p.step = max; p.span = cw * (p.tapped ? 1.45 : 1.1) + (p.cards.length - 1) * max; } };
+  for (const p of list) if (p.stack) narrow(p, Math.max(0, (room - cw * 1.45 - 6) / (p.cards.length - 1)));
+  if (!list.length) return [];
+  let items = list.map(measure);
+  if (items.reduce((a, i) => a + i.w + gap, -gap) > room) { for (const p of list) if (p.stack && !p.fan) narrow(p, Math.min(2, p.step)); items = list.map(measure); }   // closed piles close up first
+  // each card's advance to the next: its whole width where there is room, else squeezed, but never under what its pile's ×N badge needs
+  const head = items.slice(0, -1), space = Math.max(0, room - items[items.length - 1].w), full = head.map(i => i.w + gap), least = head.map((i, k) => Math.min(full[k], i.p.stack ? 30 + i.lead : 5));
+  const sum = a => a.reduce((x, y) => x + y, 0), F = sum(full), L = sum(least), t = F <= space ? 1 : F > L ? Math.max(0, (space - L) / (F - L)) : 0;
+  // (not even the least fits: the loose cards give way first, the piles keep room for their badges while there is any)
+  const piles = sum(least.filter((_, k) => head[k].p.stack)), rest = L - piles, cut = L <= space ? [1, 1] : piles < space ? [1, (space - piles) / rest] : [space / piles, 0];
+  head.forEach((i, k) => { const c = cut[i.p.stack ? 0 : 1]; least[k] *= c; full[k] = L > space ? least[k] : full[k]; });
+  const xs = []; let at = 0;
+  items.forEach((i, k) => { xs.push(at); if (k < head.length) at += least[k] + (full[k] - least[k]) * t; });
+  for (let k = items.length - 1; k >= 0; k--)        // from the right: a wide one moves left to fit, and those before it make way
+    xs[k] = Math.max(0, Math.min(xs[k], room - items[k].w, k < head.length ? xs[k + 1] - Math.max(6, least[k]) : Infinity));
+  return items.map((i, k) => [i.p, x0 + xs[k] + i.lead, y]);
 }
 let POSSEAT = null;
 // ── the battle line: what the table publishes as combat (declared attackers, declared blockers), read by the mat and by the list ──
@@ -1140,20 +1172,44 @@ function landPiles(lands, seat, mine, cw) {
 }
 function drawMat() {
   const box = $("mat"); if (!box || !S || $("matpanel").offsetParent === null || matDrag) return;
-  if (POSSEAT !== S.seat) { POSSEAT = S.seat; try { POS = JSON.parse(localStorage.getItem(posKey()) || "{}"); } catch { POS = {}; } }   // saved spots are per seat
-  const opp = (B3 && B3.seats || []).filter(s => s.name !== S.seat);
+  const opp = (B3 && B3.seats || []).filter(s => s.name !== S.seat), multi = MULTI = opp.length > 1;
+  if (POSSEAT !== posKey()) { POSSEAT = posKey(); try { POS = JSON.parse(localStorage.getItem(posKey()) || "{}"); } catch { POS = {}; } }   // saved spots are per seat
   const atk = $("atk") ? $("atk").innerHTML : "";
-  const W = box.clientWidth || 1200, H = Math.max(640, innerHeight - (parseInt(getComputedStyle(document.documentElement).getPropertyValue("--tb-h")) || 52) - (parseInt(getComputedStyle(document.documentElement).getPropertyValue("--hud-h")) || 50) - 8), cw = Math.max(64, Math.min(124, W / 15, (H - 22 - 5 * ROW_PAD - MID_H - 30) / 4 / 1.4)), ch = cw * 1.4;
-  const anyEx = [S.seat, ...opp.map(o => o.name)].some(n => exOf(n).length);
+  const W = box.clientWidth || 1200, H0 = Math.max(640, innerHeight - (parseInt(getComputedStyle(document.documentElement).getPropertyValue("--tb-h")) || 52) - (parseInt(getComputedStyle(document.documentElement).getPropertyValue("--hud-h")) || 50) - 8), cw = Math.max(64, Math.min(124, W / 15, (H0 - 22 - 5 * ROW_PAD - MID_H - 30) / 4 / 1.4)), ch = cw * 1.4;
+  const anyEx = (multi ? [S.seat] : [S.seat, ...opp.map(o => o.name)]).some(n => exOf(n).length);
   ROWX0 = W * 0.12 + (anyEx ? Math.max(0, W * 0.015 + 2 * cw + 14 - W * 0.12) : 0);
-  const sig = JSON.stringify([opp, S.permanents, S.graveyard, S.exile, S.library, [...attackers], matSel, atk, W, H, POS, [...FANNED], blCombat()]);
+  const sig = JSON.stringify([opp, S.permanents, S.graveyard, S.exile, S.library, [...attackers], matSel, atk, W, H0, POS, [...FANNED], blCombat()]);
   if (sig === matSig) return; matSig = sig;
+  // three or more: the columns. Names wrap inside their column, so the tallest one is measured first; the opponents' cards are sized to the
+  // room above the battle line, and if that would make them tiny, your half moves down instead (dy).
+  let cols = null, dy = 0;
+  const whoOf = o => `<b>${esc(o.name)}</b> ♥ ${esc(o.life)} · ${esc(o.hand ?? "?")} in hand`;
+  if (multi) {
+    const colW = W / opp.length, inner = colW - 20;
+    const probe = document.createElement("div"); probe.className = "canvas multi"; probe.style.cssText = "height:0;border:0;visibility:hidden";
+    const headW = i => i === opp.length - 1 ? inner - 40 : inner;       // (the floating 🔊 button sits over the top right corner)
+    probe.innerHTML = opp.map((o, i) => `<div class="who" style="width:${headW(i)}px">${whoOf(o)}</div>`).join(""); box.appendChild(probe);
+    const headH = Math.max(17, ...[...probe.children].map(e => e.offsetHeight)); probe.remove();
+    const pilesY = 8 + headH + 4, top = pilesY + 40 + 14, GAP = 16, fit = (midY(ch) - 6 - top - GAP) / 2;
+    const och = Math.min(ch, Math.max(fit, ch * 0.8), inner / 3 * 1.4), ocw = och / 1.4;
+    dy = Math.max(0, Math.ceil(top + 2 * och + GAP + 6 - midY(ch)));
+    cols = new Map(opp.map((o, i) => [o.name, { x: i * colW + 10, w: inner, headW: headW(i), pilesY, lands: top, crea: top + och + GAP, cw: ocw, ch: och }]));
+  }
+  const H = H0 + dy, myY = kind => rowY("me", kind, ch) + dy;
   const cards = [], seen = new Map();
   const zone = (side, seat, perms) => {
     const top = perms.filter(p => p.attached_to == null || p.equip_cost || p.equipment);   // Equipment stays visible (and clickable) when attached
     const lands = top.filter(p => isLandT(p.type)), crea = top.filter(p => !isLandT(p.type) && (isCreP(p) || p.face_down)), oth = top.filter(p => !isLandT(p.type) && !isCreP(p) && !p.face_down);
-    for (const [list, kind] of [[landPiles(lands, seat, side === "me", cw), "lands"], [crea, "crea"], [oth, "other"]])
-      for (const [p, x, y] of placeAll(list, side, kind, W, H, cw, ch)) cards.push({ p, seat, mine: side === "me", x, y });
+    const mine = side === "me", col = cols && !mine ? cols.get(seat) : null, w = col ? col.cw : cw, h = col ? col.ch : ch;
+    const piles = landPiles(lands, seat, mine, w), add = placed => { for (const [p, x, y] of placed) cards.push({ p, seat, mine, x, y, cw: w, ch: h }); };
+    if (col) { add(packRow([...piles, ...oth], col.x, col.x + col.w, col.lands, w, h)); add(packRow(crea, col.x, col.x + col.w, col.crea, w, h)); }
+    else if (multi) {                                             // my side at a table of three or more: the same spots, kept clear of each other
+      const end = W * 0.80 - cw * 0.22;
+      add(packRow(piles, ROWX0, end, myY("lands"), cw, ch)); add(packRow(crea, ROWX0, end, myY("crea"), cw, ch));
+      const y0 = myY("crea"), rows = Math.ceil(oth.length / 2), step = rows > 1 ? Math.min(ch * 0.55, (H - 44 - y0 - ch) / (rows - 1)) : 0;
+      add(oth.map((p, i) => [p, W * 0.80 + (i % 2) * cw * 1.18, y0 + Math.floor(i / 2) * step]));
+    }
+    else for (const [list, kind] of [[piles, "lands"], [crea, "crea"], [oth, "other"]]) add(placeAll(list, side, kind, W, H, cw, ch));
   };
   opp.forEach(o => zone("opp", o.name, (o.permanents || []).map(p => ({ ...p, _seat: o.name }))));
   zone("me", S.seat, S.permanents || []);
@@ -1163,35 +1219,42 @@ function drawMat() {
   const find = (seat, id) => cards.find(c => !c.p.stack && c.seat === seat && c.p.id === id);
   const bl = blPlan((seat, id) => !!find(seat, id)), lift = Math.min(ch * 0.42, ROW_PAD + MID_H / 2 - 3), badges = [];
   if (bl.any) {
-    const lineY = c => rowY(c.mine ? "me" : "opp", "crea", ch) + (c.mine ? -lift : lift);
+    const lineY = c => cols && !c.mine ? cols.get(c.seat).crea + lift : rowY(c.mine ? "me" : "opp", "crea", ch) + (c.mine ? -lift : dy + lift);
     for (const a of bl.attackers) { const c = find(a.seat, a.id); if (c) { c.line = a; c.y = lineY(c); } }
     for (const side of [true, false]) {                           // my blockers, then theirs
       const groups = bl.attackers.map(a => ({ a, ac: find(a.seat, a.id), bs: a.blockers.map(b => find(b.seat, b.id)).filter(c => c && c.mine === side) })).filter(g => g.ac && g.bs.length);
-      const xs = TableBattleLine.fan(groups.map(g => ({ x: g.ac.x, n: g.bs.length })), cw, ROWX0, Math.max(ROWX0 + 2 * cw, W - 8));
-      groups.forEach((g, i) => g.bs.forEach((c, j) => { c.line = bl.byId[c.seat + ":" + c.p.id]; c.x = xs[i][j]; c.y = lineY(c); }));
+      // (two other players fighting: both are in the top half, so each card keeps its own column and just steps to the line)
+      for (const g of groups.filter(g => multi && !side && !g.ac.mine)) g.bs.forEach(c => { c.line = bl.byId[c.seat + ":" + c.p.id]; c.y = lineY(c); });
+      const facing = groups.filter(g => !(multi && !side && !g.ac.mine)), left = multi && !side ? 10 : ROWX0, bw = facing.length ? facing[0].bs[0].cw : cw;
+      const xs = TableBattleLine.fan(facing.map(g => ({ x: g.ac.x, n: g.bs.length })), bw, left, Math.max(left + 2 * bw, W - 8));
+      facing.forEach((g, i) => g.bs.forEach((c, j) => { c.line = bl.byId[c.seat + ":" + c.p.id]; c.x = xs[i][j]; c.y = lineY(c); }));
     }
     for (const c of cards) if (c.line) { const lb = TableBattleLine.label(c.line, S.seat);
-      badges.push(`<div class="blb ${lb.cls}" style="left:${c.x + cw / 2}px;top:${c.mine ? c.y - 15 : c.y + ch + 2}px" title="${esc(lb.long)}">${esc(lb.short)}</div>`); }
+      badges.push(`<div class="blb ${lb.cls}" style="left:${c.x + c.cw / 2}px;top:${c.mine ? c.y - 15 : c.y + c.ch + 2}px" title="${esc(lb.long)}">${esc(lb.short)}</div>`); }
   }
   const pile = (seat, side, info) => {
     const gy = info.graveyard || [], gyTop = gy.length ? gy[gy.length - 1] : "", src = gyTop && window.CardArt ? CardArt.src(gyTop) : "";
-    const y = side === "me" ? rowY("me", "crea", ch) : H * ZONES[side].piles, lib = posFor(`pile:${seat}:lib`, W * 0.015, y, W, H), gp = posFor(`pile:${seat}:gy`, W * 0.015, y + ch * 1.12, W, H);
+    const col = cols && side === "opp" ? cols.get(seat) : null, pw = col ? Math.min(96, (col.w - 12) / 3) : 0, mini = col ? " mini" : "", size = col ? `--pw:${pw}px;` : "";
+    const y = col ? col.pilesY : side === "me" ? myY("crea") : H * ZONES[side].piles, lib = posFor(`pile:${seat}:lib`, col ? col.x : W * 0.015, y, W, H),
+      gp = posFor(`pile:${seat}:gy`, col ? col.x + pw + 6 : W * 0.015, col ? y : y + ch * 1.12, W, H);
     const ex = exOf(seat), exTop = ex.length ? ex[ex.length - 1] : "", exSrc = exTop && window.CardArt && CardArt.has(exTop) ? CardArt.src(exTop) : "";
-    const ep = posFor(`pile:${seat}:ex`, W * 0.015 + cw + 10, y + ch * 1.12, W, H);
-    const exPile = ex.length ? `<div class="pile ex" data-ex="${esc(seat)}" data-pos="pile:${esc(seat)}:ex" style="left:${ep[0]}px;top:${ep[1]}px" title="${esc(seat)}'s exile (${ex.length}): click to see it">${exSrc ? `<img src="${exSrc}" alt="">` : `<span class="nm">${esc(exTop)}</span>`}<span>${ex.length}</span><small><span>exile</span></small></div>` : "";
-    return exPile + `<div class="pile" data-pos="pile:${esc(seat)}:lib" style="left:${lib[0]}px;top:${lib[1]}px" title="${esc(seat)}'s library">${esc(info.library ?? "?")}<small>library</small></div>` +
-      `<div class="pile gy" data-gy="${esc(seat)}" data-pos="pile:${esc(seat)}:gy" style="left:${gp[0]}px;top:${gp[1]}px" title="${esc(seat)}'s graveyard: click to see it">${src ? `<img src="${src}" alt="">` : ""}<span>${gy.length}</span><small><span>graveyard</span></small></div>`;
+    const ep = posFor(`pile:${seat}:ex`, col ? col.x + 2 * (pw + 6) : W * 0.015 + cw + 10, col ? y : y + ch * 1.12, W, H);
+    const exPile = ex.length ? `<div class="pile ex${mini}" data-ex="${esc(seat)}" data-pos="pile:${esc(seat)}:ex" style="${size}left:${ep[0]}px;top:${ep[1]}px" title="${esc(seat)}'s exile (${ex.length}): click to see it">${exSrc ? `<img src="${exSrc}" alt="">` : `<span class="nm">${esc(exTop)}</span>`}<span>${ex.length}</span><small><span>exile</span></small></div>` : "";
+    return exPile + `<div class="pile${mini}" data-pos="pile:${esc(seat)}:lib" style="${size}left:${lib[0]}px;top:${lib[1]}px" title="${esc(seat)}'s library">${esc(info.library ?? "?")}<small>library</small></div>` +
+      `<div class="pile gy${mini}" data-gy="${esc(seat)}" data-pos="pile:${esc(seat)}:gy" style="${size}left:${gp[0]}px;top:${gp[1]}px" title="${esc(seat)}'s graveyard: click to see it">${src ? `<img src="${src}" alt="">` : ""}<span>${gy.length}</span><small><span>graveyard</span></small></div>`;
   };
   if (!window.__matScrolled && !(S.mulligan && S.mulligan.open && !S.mulligan.kept)) { window.__matScrolled = true;   // (the opening-hand question is at the top: stay there)
     setTimeout(() => { const cv = document.querySelector(".canvas"); if (cv) cv.scrollIntoView({ block: "start" }); }, 50); }
-  box.innerHTML = `<div class="canvas" style="--cw:${cw}px;height:${H}px">` +
-    opp.map(o => `<div class="who" style="top:8px"><b>${esc(o.name)}</b> ♥ ${esc(o.life)} · ${esc(o.hand ?? "?")} in hand</div>` + pile(o.name, "opp", o)).join("") +
-    `<div class="who" style="bottom:8px"><b>${esc(S.seat)}</b> ♥ ${esc(S.life ?? "")} · drag cards anywhere; click yours for its actions</div>` + pile(S.seat, "me", { library: S.library, graveyard: S.graveyard || [] }) +
-    `<div class="zl" style="left:${ROWX0}px;top:${rowY("opp", "lands", ch) - 15}px">their lands</div><div class="zl" style="left:${ROWX0}px;top:${rowY("opp", "crea", ch) - 15}px">their creatures</div>` +
-    `<div class="zl" style="left:${ROWX0}px;top:${rowY("me", "crea", ch) - 15}px">your creatures</div><div class="zl" style="left:${ROWX0}px;top:${rowY("me", "lands", ch) - 15}px">your lands</div>` +
-    `<div class="zl" style="left:${W * 0.80}px;top:${rowY("me", "crea", ch) - 15}px">artifacts · enchantments</div>` +
-    `<div class="mid" style="top:${midY(ch)}px">${atk || (bl.any ? "" : "the battle line")}</div><button class="tidy" data-tidy title="put every card back in its zone">Tidy up</button>` +
-    cards.map(c => { if (c.p.stack) return pileHtml(c, W, H, cw, ch);
+  box.innerHTML = `<div class="canvas${multi ? " multi" : ""}" style="--cw:${cw}px;height:${H}px">` +
+    opp.map((o, i) => { const col = cols && cols.get(o.name);
+      return (col && i ? `<div class="col" style="left:${col.x - 10}px;height:${midY(ch) + dy - 8}px"></div>` : "") +
+        `<div class="who" style="top:8px${col ? `;left:${col.x}px;width:${col.headW}px` : ""}">${whoOf(o)}</div>` + pile(o.name, "opp", o); }).join("") +
+    `<div class="who${multi ? " own" : ""}" style="bottom:8px"><b>${esc(S.seat)}</b> ♥ ${esc(S.life ?? "")} · drag cards anywhere; click yours for its actions</div>` + pile(S.seat, "me", { library: S.library, graveyard: S.graveyard || [] }) +
+    (multi ? "" : `<div class="zl" style="left:${ROWX0}px;top:${rowY("opp", "lands", ch) - 15}px">their lands</div><div class="zl" style="left:${ROWX0}px;top:${rowY("opp", "crea", ch) - 15}px">their creatures</div>`) +
+    `<div class="zl" style="left:${ROWX0}px;top:${myY("crea") - 15}px">your creatures</div><div class="zl" style="left:${ROWX0}px;top:${myY("lands") - 15}px">your lands</div>` +
+    `<div class="zl" style="left:${multi ? Math.min(W * 0.80, W - 215) : W * 0.80}px;top:${myY("crea") - 15}px">artifacts · enchantments</div>` +
+    `<div class="mid" style="top:${midY(ch) + dy}px">${atk || (bl.any ? "" : "the battle line")}</div><button class="tidy" data-tidy title="put every card back in its zone">Tidy up</button>` +
+    cards.map(c => { if (c.p.stack) return pileHtml(c, W, H, c.ch);
       const k = `${c.seat}:${c.p.id}`, [x, y] = c.line ? [c.x, c.y] : posFor(k, c.x, c.y, W, H);
       // a card that has just stepped onto the line, or back off it, slides there from where it was (not when the page first draws it)
       // (the mat is rebuilt whenever anything changes, so a slide that has started is carried over a rebuild: same start, same clock)
@@ -1199,16 +1262,17 @@ function drawMat() {
       const mv = moved ? { bx: was.x - x, by: was.y - y, t0: now } : was && was.mv && now - was.mv.t0 < 280 && was.x === x && was.y === y ? was.mv : null;
       seen.set(k, { x, y, line: !!c.line, mv });
       const lc = c.line ? ` bl bl-${TableBattleLine.label(c.line, S.seat).cls}` : "";
-      return mcard(c.p, c.mine).replace('<div class="mc', `<div data-pos="${esc(k)}"${c.line ? ` data-bl="${c.line.role}"` : ""} style="left:${x}px;top:${y}px${mv ? `;--bx:${mv.bx}px;--by:${mv.by}px;animation-delay:-${Math.round(now - mv.t0)}ms` : ""}" class="mc${lc}${mv ? " bl-move" : ""}`); }).join("") + badges.join("") + `</div>`;
+      return mcard(c.p, c.mine).replace('<div class="mc', `<div data-pos="${esc(k)}"${c.line ? ` data-bl="${c.line.role}"` : ""} style="${c.cw !== cw ? `--cw:${c.cw}px;` : ""}left:${x}px;top:${y}px${mv ? `;--bx:${mv.bx}px;--by:${mv.by}px;animation-delay:-${Math.round(now - mv.t0)}ms` : ""}" class="mc${lc}${mv ? " bl-move" : ""}`); }).join("") + badges.join("") + `</div>`;
   BL_PREV = seen;
   eqPaint();                                                     // (a redraw must not put out the lights of an equip in progress)
 }
 // a pile: one draggable slot; collapsed, a click acts on its top card; the ×N badge spreads it out (and back)
-function pileHtml(c, W, H, cw, ch) {
+function pileHtml(c, W, H, ch) {
   const st = c.p, k = st.stack, n = st.cards.length, top = st.cards[n - 1];
   const saved = POS[k] ? k : (st.cards.map(p => `${c.seat}:${p.id}`).find(q => POS[q]) || k), [x, y] = posFor(saved, c.x, c.y, W, H);
-  return `<div class="lstack${st.fan ? " fan" : ""}" data-pos="${esc(k)}" style="left:${x}px;top:${y}px;width:${st.span}px;height:${ch}px">` +
-    st.cards.map((p, i) => mcard(p, c.mine).replace('<div class="mc', `<div style="left:${i * st.step}px;top:${st.fan ? 0 : -i * 1.5}px;z-index:${i + 1}" class="mc${i === n - 1 ? " top" : ""}`)).join("") +
+  const lift = MULTI ? Math.min(1.5, 2 / (n - 1)) : 1.5;     // (a table of three or more has no room above a row for a tall pile)
+  return `<div class="lstack${st.fan ? " fan" : ""}" data-pos="${esc(k)}" style="${MULTI ? `--cw:${c.cw}px;` : ""}left:${x}px;top:${y}px;width:${st.span}px;height:${ch}px">` +
+    st.cards.map((p, i) => mcard(p, c.mine).replace('<div class="mc', `<div style="left:${i * st.step}px;top:${st.fan ? 0 : -i * lift}px;z-index:${i + 1}" class="mc${i === n - 1 ? " top" : ""}`)).join("") +
     `<button class="cnt" data-lfan="${esc(k)}" title="${n} × ${esc(top.name)}${st.tapped ? " (tapped)" : ""}: ${st.fan ? "stack them again" : "spread them out"}">×${n}</button></div>`;
 }
 function posFor(k, x, y, W, H) { const p = POS[k]; return p ? [p[0] * W, p[1] * H] : [x, y]; }
@@ -1384,10 +1448,9 @@ function draw() {
   $("mana").textContent = (S.mana_sources?.length ? "Mana: " + S.mana_sources.join(", ") : "No untapped mana") + " · Cast taps your lands for you: don't tap them first.";
   $("alert").innerHTML = alert ? `<div class="alert">${alert.html}</div>` : "";
   { const gyOf = n => n === S.seat ? (S.graveyard || []) : (((S.opponents || {})[n] || {}).graveyard || (((B3 && B3.seats) || []).find(s => s.name === n) || {}).graveyard || []);
-    // "onmat": the mat has a pile of its own for this seat (mine always; the other player's when there is just one: with more, their piles
-    // are drawn on the same spot and cover each other), so the button is hidden wherever the mat is shown. My own exile keeps its button
+    // "onmat": the mat has a pile of its own for this seat (every seat on it has), so the button is hidden wherever the mat is shown. My own exile keeps its button
     // everywhere: it may hold cards I can still play, and a card dragged over its pile on the mat covers it.
-    const others = ((B3 && B3.seats) || []).map(s => s.name).filter(n => n !== S.seat), onMat = n => n === S.seat || (others.length === 1 && others[0] === n) ? ' class="onmat"' : "";
+    const others = ((B3 && B3.seats) || []).map(s => s.name).filter(n => n !== S.seat), onMat = n => n === S.seat || others.includes(n) ? ' class="onmat"' : "";
     $("gyrow").innerHTML = [S.seat, ...Object.keys(S.opponents || {})].map(n => exOf(n).length ? `<button${n === S.seat ? "" : onMat(n)} data-ex="${esc(n)}" title="open ${esc(n)}'s exile">📦 ${n === S.seat ? "My" : esc(n) + "'s"} exile (${exOf(n).length})</button>` : "").join("") + [S.seat, ...Object.keys(S.opponents || {})].map(n => `<button${onMat(n)} data-gy="${esc(n)}" title="open ${esc(n)}'s graveyard">🪦 ${n === S.seat ? "My" : esc(n) + "'s"} graveyard (${gyOf(n).length})${n === S.seat && (S.zone_abilities || []).some(a => a.zone === "graveyard") ? ` · ${(S.zone_abilities || []).filter(a => a.zone === "graveyard" && a.can !== false).length} usable` : ""}</button>`).join(""); }
   const hand = S.hand || [];
   const myTurn = !!(PH && PH.player && S && PH.player === S.seat);       // land, attack and end-turn are for your own turn
