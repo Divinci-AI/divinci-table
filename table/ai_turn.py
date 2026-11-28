@@ -14,7 +14,7 @@ import re
 import time
 
 import voice
-from player import VirtualPlayer, _short_text
+from player import MCCOY_RX, VirtualPlayer, _short_text
 
 MAX_CASTS = 10
 
@@ -328,6 +328,43 @@ def resolve_block(p: VirtualPlayer, choice, amount: int, trample: bool, attacker
             died = attacker or who
     return {"said": said, "blocker": choice.name, "life": p.life, "attacker_died": died, "through": through,
             "attacker_lifelink": to_blockers if atk_link else 0}
+
+
+# Card text that can make the SPLIT of the damage show even when every blocker is dealt lethal: protection and prevention (damage that
+# doesn't happen: lifelink), and abilities that hear a creature being dealt damage. Anywhere on either board: in doubt, the attacker is asked.
+ORDER_SHOWS_RX = re.compile(r"protection from|\bprevent\w*\b[^.]*\bdamage\b|\b(?:is|are) dealt\b|\bdealt damage\b|"
+                            r"\bdeals (?:\w+ )?damage to (?:a|an|another|that|one or more) (?:\w+ )?creature", re.I)
+
+
+def combat_order_matters(d: VirtualPlayer, blockers: list, power: int, atk=None, atk_owner=None) -> bool:
+    """Can the damage-assignment order (C.R. 510.1c) change what happens? `power` is one strike's. atk/atk_owner: the attacking permanent when
+    the table has one (without it, a real-card attacker, resolve_block gives it no keywords, and neither does this). When in doubt: True.
+
+    It cannot when every blocker is dealt lethal damage whatever the order (toughness less damage marked, 1 with deathtouch; indestructible
+    ones count the same), in ONE step: the same creatures die, the same excess tramples over, the same lifelink. Also when the blockers'
+    first strike kills the attacker before it deals anything. It can, even so, when a card on the table hears or stops damage
+    (ORDER_SHOWS_RX), or a double striker would hit a blocker again that its controller's replacement saved."""
+    if len(blockers) < 2 or power <= 0:
+        return False
+    known = atk is not None and atk_owner is not None
+    ak = set(atk_owner.kws(atk, my_turn=True)) if known else set()
+    seats = [d, *([atk_owner] if known else [])]
+    texts = [str(q.card.get("text") or "") for s in seats for q in s.battlefield if not q.face_down]
+    bk = [set(d.kws(b)) for b in blockers]
+    if any(ORDER_SHOWS_RX.search(x) for x in texts) or any("protection" in str(k).lower() for ks in [ak, *bk] for k in ks):
+        return True
+
+    def first(k):
+        return "First strike" in k or "Double strike" in k
+    if known and not first(ak) and "Indestructible" not in ak and atk.counters <= 0:
+        hits = [(d.stats(b)[0], k) for b, k in zip(blockers, bk) if first(k) and d.stats(b)[0] > 0]
+        if hits and (any("Deathtouch" in k for _n, k in hits) or sum(n for n, _k in hits) >= atk_owner.stats(atk)[1] - atk.damage):
+            return False                                 # dead before its damage: there is nothing to order
+    touch = "Deathtouch" in ak
+    if power < sum(1 if touch else max(0, d.stats(b)[1] - b.damage) for b in blockers):
+        return True                                      # somebody gets less than lethal: the order says who
+    return "Double strike" in ak and any(b.counters > 0 for b in blockers) \
+        and any(MCCOY_RX.search(q.card.get("text") or "") for q in d.battlefield if not q.face_down)
 
 
 def combat_order_policy(d: VirtualPlayer, blockers: list) -> list:

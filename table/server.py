@@ -2252,13 +2252,20 @@ def combat_order_blockers(e: dict):
 
 def combat_order_owed(sn: str) -> list:
     """This attacker's combat entries that still owe the damage-assignment order (C.R. 510.1c): an attacking creature of the engine's facing
-    MORE THAN ONE blocker, with no order recorded yet."""
+    MORE THAN ONE blocker, where the order can change something (combat_order_needed), with no order recorded yet."""
     a = VPS.get(sn)
     if a is None:
         return []
     orders = a.__dict__.get("damage_orders") or {}
     return [e for e in combat_entries(sn)
-            if e.get("ref") and attacker_perm(e) is not None and len(combat_order_blockers(e)[1]) > 1 and str(e["ref"]) not in orders]
+            if e.get("ref") and attacker_perm(e) is not None and str(e["ref"]) not in orders and combat_order_needed(e)]
+
+
+def combat_order_needed(e: dict) -> bool:
+    """Can the order of this attacker's blockers change what happens (ai_turn.combat_order_matters)? As the board is now."""
+    from ai_turn import combat_order_matters
+    d, bs = combat_order_blockers(e)
+    return d is not None and combat_order_matters(d, bs, cur_power(e), atk=attacker_perm(e), atk_owner=VPS.get(e["attacker"]))
 
 
 def combat_order_items(sn: str) -> list:
@@ -2374,7 +2381,7 @@ def combat_damage_step(sn: str, claims: dict | None = None, only: list | None = 
                 order = None                              # the ATTACKER's damage-assignment order (C.R. 510.1c)
                 if a is not None and e.get("ref"):
                     ref = str(e["ref"])
-                    if len(blockers) > 1 and ref not in (a.__dict__.get("damage_orders") or {}):
+                    if ref not in (a.__dict__.get("damage_orders") or {}) and combat_order_needed(e):
                         combat_order_default(sn, e)       # damage dealt by another route (the turn ended, the host walked on): never stuck
                     combat_order_drop(sn, ref)
                     order = (a.__dict__.get("damage_orders") or {}).pop(ref, None)
