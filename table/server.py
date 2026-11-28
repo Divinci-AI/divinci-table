@@ -1879,6 +1879,8 @@ def combat_step_after_block(attacker_seat: str):
 # into 2+ blockers owes the damage-assignment order (C.R. 510.1c); an agent seat is never asked] → done. Each entry of
 # COMBAT["pending"] stays there until damage, with "answered", "blockers" (the defender's permanent ids), "blocker_seat" and "blocked".
 # COMBAT["used"] is every creature that is blocking. Nothing in here changes a life total before combat_damage_step.
+# A person's REAL-DECK attacker has no declaration and no ref: its entry carries the order itself ("oid", "picked", "order_at" while the
+# question is open on their page, "order" once it is settled).
 COMBAT_BATCH = [0]                                   # > 0 while a damage step is being dealt: the game-over check waits for the whole step (M23)
 _COMBAT_TL = threading.local()                       # .said: what the table said while moving combat on inside the current request
 COMBAT_LOOP = {"on": False, "busy": 0.0}              # busy: when a seat's request last began (the loop leaves that request its own order of lines)
@@ -2241,6 +2243,8 @@ def combat_tick():
             # aimed at an engine seat are its brain's to answer, as before: left for it, or for the turn's end.)
             loose = [e for e in combat_entries(sn) if e["defender"] in PILOTS]
             if loose and all(e.get("answered") or is_out(e["defender"]) for e in loose):
+                if combat_person_order_wait(sn, loose):
+                    continue                         # their damage-assignment order is still open on their page
                 combat_damage_step(sn, only=loose)
 
 
@@ -2265,7 +2269,7 @@ def combat_order_needed(e: dict) -> bool:
     """Can the order of this attacker's blockers change what happens (ai_turn.combat_order_matters)? As the board is now."""
     from ai_turn import combat_order_matters
     d, bs = combat_order_blockers(e)
-    return d is not None and combat_order_matters(d, bs, cur_power(e), atk=attacker_perm(e), atk_owner=VPS.get(e["attacker"]))
+    return d is not None and not is_out(d.name) and not is_out(e["defender"]) and combat_order_matters(d, bs, cur_power(e), atk=attacker_perm(e), atk_owner=VPS.get(e["attacker"]))
 
 
 def combat_order_items(sn: str) -> list:
@@ -2343,6 +2347,93 @@ def combat_order_settle(sn: str, d: dict) -> bool:
     return bool(combat_order_owed(sn))
 
 
+# ── the same choice for a person attacking with REAL cards: the table owns the blockers but not the attacker, so there is no seat of the
+#    engine's to park a question on. It sits on the combat entry, is published in /api/phase, and their own page answers it. ──
+
+def combat_person_orders() -> list:
+    """The real-deck attackers whose damage-assignment order is open right now (combat entries)."""
+    return [e for e in COMBAT["pending"] if e["attacker"] not in VPS and e.get("order_at") and e.get("order") is None]
+
+
+def combat_person_order_default(sn: str, e: dict, why: str = ""):
+    """The table's order for a real-deck attacker (what they had picked so far stays first; the rest by combat_order_policy), said aloud."""
+    from ai_turn import combat_order_policy
+    d, bs = combat_order_blockers(e)
+    here = [q.id for q in combat_order_policy(d, bs)]
+    first = [i for i in (e.get("picked") or []) if i in here]
+    combat_person_order_set(sn, e, first + [i for i in here if i not in first], why)
+
+
+def combat_person_order_set(sn: str, e: dict, ids: list, why: str = ""):
+    d, bs = combat_order_blockers(e)
+    names = {q.id: d.shown(q) for q in bs}
+    e["order"] = list(ids)
+    e.pop("order_at", None)
+    combat_line(sn, f"{e['name']}: {why}damage order: {', then '.join(names[i] for i in ids if i in names)}.", "damage")
+
+
+def combat_person_order_wait(sn: str, entries: list) -> bool:
+    """Ask a real-deck attacker for every order that can change something (C.R. 510.1c), and say whether the damage still waits for one.
+    A seat nobody would answer from a page (not a person at the table, or out of the game) is not asked; a person who has
+    not answered in DAMAGE_ORDER_SECS gets the table's order. VP_LOCK is the caller's."""
+    waiting = False
+    for e in entries:
+        if e.get("order") is not None:
+            continue
+        if not combat_order_needed(e):
+            e.pop("order_at", None)                  # (a question the board has since made pointless is taken back)
+            continue
+        if is_out(sn) or not any(h["name"] == sn for h in HUMANS):
+            combat_person_order_default(sn, e)
+        elif not e.get("order_at"):
+            COMBAT["order_seq"] = COMBAT.get("order_seq", 0) + 1
+            e.update(oid=COMBAT["order_seq"], picked=[], order_at=time.time())
+            n = len(combat_order_blockers(e)[1])
+            text = f"{e['name']} is blocked by {n}: choose your damage order on your page (which blocker is damaged first)."
+            combat_line(sn, text, "block")
+            emit("attention", kind="combat", addressee=sn, text=text)
+            combat_loop_start()                      # (the clock runs even if nothing else happens)
+            waiting = True
+        elif time.time() - e["order_at"] >= DAMAGE_ORDER_SECS:
+            combat_person_order_default(sn, e, f"no order was chosen in {DAMAGE_ORDER_SECS:g} s; the table's ")
+        else:
+            waiting = True
+    return waiting
+
+
+def combat_person_order_public() -> list:
+    """The open questions, for every page (attackers and blockers are public): the blockers still to be placed, in the table's own order."""
+    from ai_turn import combat_order_policy
+    out = []
+    for e in combat_person_orders():
+        d, bs = combat_order_blockers(e)
+        if d is None or len(bs) < 2:
+            continue
+        out.append({"id": e["oid"], "by": e["attacker"], "attacker": e["name"], "power": cur_power(e), "trample": e["trample"],
+                    "defender": d.name, "picked": [i for i in e.get("picked") or [] if any(q.id == i for q in bs)],
+                    "blockers": [{"id": q.id, "name": d.shown(q), "pt": "{}/{}".format(*d.stats(q)), "damage": q.damage}
+                                 for q in combat_order_policy(d, bs)],
+                    "seconds_left": round(max(0.0, DAMAGE_ORDER_SECS - (time.time() - e.get("order_at", time.time()))))})
+    return out
+
+
+def combat_person_order_pick(by: str, oid, pick) -> tuple[int, dict]:
+    """One position of the order from the attacker's page: `pick` is the blocker damaged next. The last position is what is left."""
+    with VP_LOCK:
+        e = next((x for x in combat_person_orders() if x["attacker"] == by and x.get("oid") == oid), None)
+        if e is None or GAME_OVER.get("over"):
+            return 409, {**phase_public(), "error": "that damage order is no longer open"}
+        ids = [q.id for q in combat_order_blockers(e)[1]]
+        picked = [i for i in e.get("picked") or [] if i in ids]
+        if type(pick) is not int or pick not in ids or pick in picked:
+            return 400, {**phase_public(), "error": "pick one of the blockers that has no place in the order yet"}
+        e["picked"] = picked = [*picked, pick]
+        if len(picked) >= len(ids) - 1:
+            combat_person_order_set(by, e, picked + [i for i in ids if i not in picked])
+            combat_tick()                            # the last answer: the damage is dealt now
+    return 200, {**phase_public(), "ok": True}
+
+
 def combat_damage_step(sn: str, claims: dict | None = None, only: list | None = None) -> list[str]:
     """THE combat damage step of seat `sn`'s attack (M1): every attacker's damage in one batch, from the board as it is NOW.
       - an attacker that left the battlefield deals nothing (M16); a blocker that left neither deals nor takes any, and its attacker stays
@@ -2385,6 +2476,10 @@ def combat_damage_step(sn: str, claims: dict | None = None, only: list | None = 
                         combat_order_default(sn, e)       # damage dealt by another route (the turn ended, the host walked on): never stuck
                     combat_order_drop(sn, ref)
                     order = (a.__dict__.get("damage_orders") or {}).pop(ref, None)
+                elif a is None:                           # a real-deck attacker: its order is on the entry
+                    if e.get("order") is None and combat_order_needed(e):
+                        combat_person_order_default(sn, e)    # (dealt by another route, as above)
+                    order = e.get("order")
                 life0 = d.life
                 if e.get("blocked") and not blockers:
                     n = hit_power(e) if e["trample"] else 0
@@ -2456,7 +2551,8 @@ def combat_gate(sn: str, act: str, b: dict) -> tuple | None:
                triggers or the defenders' blocks are still owed; in the window after blocks they are the attacker's PASS, and the damage is
                dealt as soon as everyone else has passed too."""
     if sn in VPS and PHASE.get("player") is not None and not on_turn(sn) and act in ("cast", "activate", "turn-up"):
-        who = next((n for n, x in (COMBAT.get("decl") or {}).items() if x.get("stage") == "order" and combat_decl(n) is x), None)
+        who = next((n for n, x in (COMBAT.get("decl") or {}).items() if x.get("stage") == "order" and combat_decl(n) is x), None) \
+            or next((e["attacker"] for e in combat_person_orders()), None)
         if who:                                      # nobody has priority while combat damage is being assigned
             return 409, {**phase_public(), "waiting": who, "error": f"waiting on {who}: assigning combat damage (retry)"}
     if sn not in VPS or PHASE.get("player") is None or not on_turn(sn):
@@ -2606,11 +2702,13 @@ def combat_restore(d: dict | None):
     for x in (COMBAT.get("decl") or {}).values():
         if x.get("stage") == "order":
             x["order_at"] = time.time()               # the clock for a damage order starts again with the table
+    for e in combat_person_orders():
+        e["order_at"] = time.time()
     if isinstance(d.get("tick"), int):
         _pl.DEATH_TICK[0] = d["tick"]
     if "died" in d:
         _pl.DIED_THIS_TURN[0] = d["died"]
-    if any(x.get("stage") != "done" for x in (COMBAT.get("decl") or {}).values()):
+    if any(x.get("stage") != "done" for x in (COMBAT.get("decl") or {}).values()) or combat_person_orders():
         combat_loop_start()
 
 
@@ -2626,10 +2724,12 @@ def combat_loop_start():
             try:
                 if time.time() - COMBAT_LOOP["busy"] < 0.4:
                     continue                         # a seat is acting right now: its request moves combat on itself, lines in order
-                if not GAME_OVER.get("over") and any(x.get("stage") != "done" for x in (COMBAT.get("decl") or {}).values()):
-                    before = [(k, x.get("stage")) for k, x in (COMBAT.get("decl") or {}).items()]
+                def where():
+                    return [(k, x.get("stage")) for k, x in (COMBAT.get("decl") or {}).items()], len(COMBAT["pending"])
+                if not GAME_OVER.get("over") and (any(x.get("stage") != "done" for x in (COMBAT.get("decl") or {}).values()) or combat_person_orders()):
+                    before = where()
                     combat_tick()
-                    if before != [(k, x.get("stage")) for k, x in (COMBAT.get("decl") or {}).items()]:
+                    if before != where():
                         snapshot()                   # (a damage step dealt between requests is saved like any other change)
             except Exception as e:                   # noqa: BLE001 — never let the loop die
                 print(f"combat loop: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
@@ -3460,6 +3560,8 @@ def waiting_on() -> list[dict]:
 def phase_public() -> dict:
     out = _phase_public0()
     out["waiting_on"] = waiting_on()                  # R12: public, with the seat, what, and since when
+    if combat_person_orders():
+        out["damage_orders"] = combat_person_order_public()   # a real-deck attacker's open damage-assignment order (their page asks)
     out["bots"] = [n for n in VPS if is_bot(n)]       # R24: `ai` lists every seat the table runs; these are the ones nobody drives
     out["driven"] = list(PILOTS)                      # …and these answer through a seat key (a person, or a bot such as the autopilot)
     out["played_by"] = {n: played_by(n) for n in list(VPS) + [h["name"] for h in HUMANS]}   # …and who that is: person | autopilot | model | table | unknown
@@ -3611,6 +3713,9 @@ def next_step(by: str | None = None, shared: bool = False, confirm: bool = False
             return 200, phase_public()
         if HOLD["on"]:
             return 409, {**phase_public(), "error": f"on hold ({HOLD['by'] or 'the table'}) — release ⏸ Hold to go on"}
+        mine_ = next((e for e in combat_person_orders() if e["attacker"] == PHASE["player"]), None)
+        if mine_:                                     # their turn does not walk past a choice that is theirs (it times out by itself)
+            return 409, {**phase_public(), "error": f"choose first: the damage order for {mine_['name']} (which blocker is damaged first)"}
         q = next((t for t in TODOS if t.get("kind") == "question" and not t["done"]), None)
         if q:                                         # the table must settle what a player asked first
             return 409, {**phase_public(), "error": f"waiting on {q.get('ask')}'s question: {q['text'][:90]}"}
@@ -4814,6 +4919,7 @@ os.chmod(tok_path, 0o600)
 REMOTE_SEAT_POSTS = {
     "/api/life": ("player", True), "/api/stage/hand": ("player", True), "/api/fair/word": ("player", True),
     "/api/declare/attack": ("by", True), "/api/chat": ("by", True), "/api/card-action": ("seat", True),
+    "/api/damage-order": ("by", True),
     "/api/highroll/start": ("by", False), "/api/highroll/roll": ("by", False),
     "/api/phase/back": ("by", False), "/api/phase/back/confirm": ("by", False), "/api/phase/hold": ("by", False), "/api/phase/windows": ("by", False),
     "/api/todo/answer": ("by", False), "/api/todo/done": ("by", False), "/api/placed": ("by", False),
@@ -4825,7 +4931,7 @@ LAN_OK = {("GET", "/me"), ("GET", "/api/events"), ("GET", "/watch"), ("GET", "/a
           ("GET", "/api/fair/verify"), ("GET", "/api/voice-config"), ("GET", "/api/card"), ("GET", "/lobby"), ("GET", "/api/lobby"), ("GET", "/api/game/summary"), ("GET", "/api/match"), ("POST", "/api/match/next"),
           ("GET", "/api/instance"), ("GET", "/api/played-by"), ("POST", "/api/seat/played-by"),   # which process; who plays each seat (a seat's own key, or the host)
           ("POST", "/api/fair/word"), ("POST", "/api/life"), ("POST", "/api/seat/check"),
-          ("GET", "/api/phase"), ("GET", "/api/game/id"), ("GET", "/api/checklist"), ("GET", "/api/seat/claims"), ("POST", "/api/seat/claim"), ("POST", "/api/seat/handoff"), ("POST", "/api/autopass"), ("POST", "/api/ready"), ("POST", "/api/declare-deck"), ("GET", "/api/deckdecl"), ("GET", "/api/cardnames"), ("GET", "/api/highroll"), ("POST", "/api/highroll/start"), ("POST", "/api/highroll/roll"), ("POST", "/api/phase/next"), ("POST", "/api/phase/back"), ("POST", "/api/phase/back/confirm"), ("POST", "/api/phase/windows"), ("POST", "/api/phase/hold"), ("GET", "/api/todos"), ("POST", "/api/todo/done"), ("POST", "/api/todo/answer"), ("POST", "/api/declare/attack"), ("POST", "/api/my-board"), ("POST", "/api/public-board"), ("POST", "/api/openmic/rate"), ("POST", "/api/chat"), ("POST", "/api/chat/photo"), ("POST", "/api/card-action"), ("GET", "/api/history"), ("GET", "/log"), ("GET", "/api/placed"), ("POST", "/api/placed"), ("GET", "/xr"), ("GET", "/api/board3d"),
+          ("GET", "/api/phase"), ("GET", "/api/game/id"), ("GET", "/api/checklist"), ("GET", "/api/seat/claims"), ("POST", "/api/seat/claim"), ("POST", "/api/seat/handoff"), ("POST", "/api/autopass"), ("POST", "/api/ready"), ("POST", "/api/declare-deck"), ("GET", "/api/deckdecl"), ("GET", "/api/cardnames"), ("GET", "/api/highroll"), ("POST", "/api/highroll/start"), ("POST", "/api/highroll/roll"), ("POST", "/api/phase/next"), ("POST", "/api/phase/back"), ("POST", "/api/phase/back/confirm"), ("POST", "/api/phase/windows"), ("POST", "/api/phase/hold"), ("GET", "/api/todos"), ("POST", "/api/todo/done"), ("POST", "/api/todo/answer"), ("POST", "/api/declare/attack"), ("POST", "/api/damage-order"), ("POST", "/api/my-board"), ("POST", "/api/public-board"), ("POST", "/api/openmic/rate"), ("POST", "/api/chat"), ("POST", "/api/chat/photo"), ("POST", "/api/card-action"), ("GET", "/api/history"), ("GET", "/log"), ("GET", "/api/placed"), ("POST", "/api/placed"), ("GET", "/xr"), ("GET", "/api/board3d"),
           ("GET", "/table"), ("GET", "/api/ai/state"), ("GET", "/board"),     # the table page as a viewer: its mic, camera, reset
                                                           # and AI-turn controls POST to routes still local-only
           ("GET", "/api/journal/due"), ("GET", "/api/journal"), ("POST", "/api/journal"), ("POST", "/api/identity"),   # a pilot's own journal and identity: the handlers need that seat's key
@@ -7091,6 +7197,12 @@ class H(BaseHTTPRequestHandler):
                     return self._send(400, {"error": "no attack: pick an attacker and someone to attack"})
                 emit("declare", kind="attack", by=by, attacks=out)
                 return self._send(200, {"declared": out})
+            if self.path == "/api/damage-order":           # a real-deck attacker places one blocker in the order: {"by", "id", "pick"}
+                b = self._json()
+                code_, out_ = combat_person_order_pick(str(b.get("by", ""))[:30], b.get("id"), b.get("pick"))
+                if code_ == 200:
+                    snapshot()
+                return self._send(code_, out_)
             if self.path == "/api/todo/answer":            # anyone answers a player's question: {"id": 7, "text": "...", "by": "Sam"}
                 b = self._json()
                 t = next((x for x in TODOS if x["id"] == b.get("id") and x.get("kind") == "question"), None)
