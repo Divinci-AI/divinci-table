@@ -326,8 +326,8 @@ check(host("kale", guard=lambda t: "pick" in t) == (0, 0) and host(None, guard=l
 # ── 8. wired where it must be (structural) ───────────────────────────────────────────────────────────────────────────────────────
 print("wiring")
 srv = (REPO / "table" / "server.py").read_text()
-check(re.search(r'if event_type == "say" and os\.environ\.get\("TABLE_VOICE_ENGINE".*?kale_voice\.speak_event\(e, is_bot\)', srv, re.S) is not None,
-      "table/server.py emit() hands `say` events to kale_voice.speak_event(e, is_bot) only when TABLE_VOICE_ENGINE=kale")
+check(re.search(r'if event_type in \("say", "new-game"\) and os\.environ\.get\("TABLE_VOICE_ENGINE".*?kale_voice\.speak_event\(e, agent_seat\)', srv, re.S) is not None,
+      "table/server.py emit() hands `say` and `new-game` events to kale_voice.speak_event(e, agent_seat) only when TABLE_VOICE_ENGINE=kale")
 ds = (REPO / "draft" / "draft_server.py").read_text()
 check("HostVoice(enabled=True, guard=lambda t: self.banter.names_card(t, strict=True))" in ds, "draft_server gives the host voice the card-name guard")
 

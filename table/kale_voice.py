@@ -22,6 +22,7 @@ What this module is, and is not:
 """
 from __future__ import annotations
 
+import atexit
 import importlib.util
 import os
 import queue
@@ -90,6 +91,7 @@ def _load_runtime(directory: Path):
         raise KaleUnavailable(f"{d} is missing {', '.join(missing)}")
     try:
         import onnxruntime
+        import quickjs                                      # noqa: F401 — the text front end (the runtime's other route, node, is not shipped)
         onnxruntime.set_default_logger_severity(3)          # (its graph-cleanup warnings are not for a table's stderr)
         spec = importlib.util.spec_from_file_location("kale_tts", d / "python" / "kale_tts.py")
         mod = importlib.util.module_from_spec(spec)
@@ -190,6 +192,15 @@ class Speaker:
             finally:
                 self.q.task_done()
 
+    def flush(self) -> None:
+        """Drop every line still waiting (the one being spoken finishes)."""
+        while True:
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                return
+            self.q.task_done()
+
     def wait_idle(self, timeout: float = 30.0) -> bool:
         """(tests) True when everything queued has been spoken."""
         end = threading.Event()
@@ -223,6 +234,7 @@ class Speaker:
         audio = self.model.synth(voice, text)
         if self._tmp is None:
             self._tmp = Path(tempfile.mkdtemp(prefix="kale-voice-"))      # mkdtemp is 0700
+            atexit.register(self.close)
         fd, name = tempfile.mkstemp(suffix=".wav", dir=self._tmp)
         os.close(fd)
         try:
@@ -261,9 +273,12 @@ _TABLE_SPEAKER: Speaker | None = None
 def speak_event(e: dict, is_ai) -> bool:
     """A table `say` event -> Kale, when engine=kale. Speaks exactly what the table pages speak for the event: `speech` (the line respelled
     for a voice) when the event has one, else `text`; an explicit empty `speech` means silent. Only AI seats (is_ai(name)) that have a
-    voice in the map; TABLE_NO_VOICE=1 keeps everything quiet. Returns whether a line was queued. Never raises."""
+    voice in the map; TABLE_NO_VOICE=1 keeps everything quiet. A `new-game` event drops the lines still waiting from the finished game.
+    Returns whether a line was queued. Never raises."""
     global _TABLE_SPEAKER
     try:
+        if e.get("type") == "new-game" and _TABLE_SPEAKER is not None:
+            _TABLE_SPEAKER.flush()
         if engine() != "kale" or os.environ.get("TABLE_NO_VOICE") == "1" or e.get("type") != "say":
             return False
         who = e.get("speaker")
