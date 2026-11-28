@@ -10,11 +10,20 @@ def call(m, p, body=None):
         with urllib.request.urlopen(r, timeout=10) as x: return x.status, json.loads(x.read() or b"{}")
     except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b"{}")
     except Exception as e: return 0, {"error": str(e)}
-last = ""
+last, held_seen = "", None
 while True:
     c, ph = call("GET", "/api/phase")
     if c == 200:
         ps = ph.get("passes") or {}
+        h = ph.get("held") or {}
+        if "Claude" in (h.get("waiting") or []) and not h.get("paying") and h.get("id") != held_seen:     # a spell waits on a response
+            mine = (call("GET", "/api/brain/state?seat=Claude")[1] or {}).get("held") or {}
+            if mine.get("asked") and mine.get("id") == h.get("id"):
+                held_seen = h.get("id")
+                if mine.get("can"):
+                    print("RESPONSE POSSIBLE", h.get("by"), h.get("spell"), "(I can cast: " + ", ".join(mine["can"]) + ")", flush=True)
+                else:
+                    print("auto-passed", h.get("spell"), call("POST", "/api/brain/pass", {"seat": "Claude", "player": ph.get("player"), "step": ph.get("step")})[0], flush=True)
         key = f"{ph.get('player')}|{ph.get('index')}|{len(ps.get('passed') or [])}"
         if ph.get("player") == "Claude" and key != last:
             if not last.startswith("Claude|") or ph.get("step") == "untap":    # once per turn: when it starts

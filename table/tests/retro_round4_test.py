@@ -879,6 +879,8 @@ def table_summary():
         t.lands(C, 4, "Swamp")
         t.turn(C)
         c, d = t.act(C, "cast", name="He's Dead, Jim", targets=[{"at": M, "ref": f"#{crusher}"}])
+        if (d.get("private") or {}).get("held"):            # Michael holds an instant, so the spell waits for him (2026-11-28): he lets it resolve
+            t.call("POST", "/api/brain/pass", {"seat": M}, key=t.keys[M])
         t.act(C, "surveil", graveyard=[]) if t.state(C).get("pending_surveil") else None
         check(c == 200 and t.perm(M, "Dr. Beverly Crusher") is None, "He's Dead, Jim destroys Dr. Beverly Crusher", (c, d))
         c, d = t.call("POST", "/api/brain/manual", {"seat": M, "op": "token", "name": "Borg", "power": 1, "toughness": 1, "n": 1})

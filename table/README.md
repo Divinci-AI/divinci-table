@@ -88,6 +88,16 @@ table/tablectl.py life Michael -5            # also: destroy/exile/bounce/tap/un
 - **Board changes caused by opponents' cards** (a human's removal spell on the AI's creature) are
   applied by the brain with `destroy`/`exile`/`bounce`, because the server cannot see the physical cards.
 
+## Answering a spell (virtual-deck seats)
+
+The table has no stack: a spell normally resolves the moment it is cast. It waits when somebody could answer it: an opposing seat holds a
+counterspell it can cast at it, or the spell targets an opposing seat (or one of its permanents) and that seat can cast something at
+instant speed (an instant or a flash card it can pay for, with something legal to aim at). Only that seat is asked, on its hand page: cast
+the response, or "Pass: let it resolve". The response resolves first (it is not held in turn), then the waiting spell checks its targets
+again and fizzles if none is still legal. The wait is bounded by `TABLE_RESPOND_SECS` (20 s), with step timeouts on or off; the host can end
+it early with `table/tablectl.py release`. `TABLE_RESPOND=off` turns the windows off. Not held: activated abilities, and targets chosen
+after a permanent has already entered.
+
 ## The check-in declares each commander and deck list
 
 Before START, the check-in panel (`assets/checkin.js`, on /me, /board, /hand, /stage) asks each **person** for their commander

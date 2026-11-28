@@ -307,6 +307,7 @@ def main():
     ro = sub.add_parser("role"); ro.add_argument("ref"); ro.add_argument("kind")
     en = sub.add_parser("end"); en.add_argument("text", nargs="?")
     sub.add_parser("pass", help="answer a priority window: no instant this time")
+    sub.add_parser("release", help="host: stop waiting for a response to a held spell (the player asked is away): it resolves now")
     td = sub.add_parser("todo", help='ask the physical table to do something: todo "Move Hunted Horror to your graveyard" --for Sam')
     td.add_argument("text", nargs="+"); td.add_argument("--for", dest="for_", default="")
     ak = sub.add_parser("ask", help='a question to the table, shown as coming from this seat: ask "Which card?" --option "Sol Ring"')
@@ -458,6 +459,9 @@ def main():
         return act("end", text=a.text)
     if a.cmd == "pass":
         return act("pass", quiet=True)
+    if a.cmd == "release":
+        d = req("POST", "/api/held/release", {})
+        return print("released: the held spell went ahead" if not d.get("held") else json.dumps(d.get("held")))
     if a.cmd == "ask":
         r = req("POST", "/api/todo", {"items": [{"text": a.text, "for": a.to, "ask": a.seat or SEAT or "Claude", "options": a.option}]})
         print(json.dumps(r["added"])); return

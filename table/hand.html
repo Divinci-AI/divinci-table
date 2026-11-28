@@ -61,6 +61,7 @@ select{padding:7px;border-radius:8px;background:#071820;color:var(--ink);border:
 #handtoast button{margin-left:10px;min-height:40px}
 /* (B2) a choice or a surveil the table is waiting on is never painted under the cast panel or the fan */
 #choicepanel,#effpanel,#mullpanel,#heldbox,#alert{position:relative;z-index:360}
+#heldbox.asked{position:fixed;top:64px;left:50%;transform:translateX(-50%);width:min(560px,94vw);z-index:9650;filter:drop-shadow(0 10px 24px #000c)}
 .paypiles{margin:4px 0 8px;padding:8px;border-radius:10px;background:#ffffff08;box-shadow:inset 0 0 0 1px var(--line)}
 .payg{display:flex;align-items:center;gap:8px;min-height:48px}.payg .payn{flex:1;min-width:0}.payg button{width:48px;min-height:44px;font-size:22px;padding:0;margin:0}.payk{min-width:1.6em;text-align:center;font:800 18px ui-monospace,Menlo,monospace}
 .payc{display:inline-flex;gap:2px;min-width:30px}.pmp{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:50%;font:800 12px system-ui;border:1px solid #0008}
@@ -2005,25 +2006,30 @@ function drawZone() {
   const list = (S.zone_abilities || []).filter(a => a.zone === "graveyard"), sig = JSON.stringify([list, (S.mana_sources || []).length]); if (sig === zoneSig) return; zoneSig = sig;
   box.innerHTML = list.length ? `<div class="panel"><h2>From your graveyard</h2><div class="sub">Abilities of cards in your graveyard (open the graveyard to see the cards).</div>${zoneAbilRows("graveyard", undefined, "zb")}</div>` : "";
 }
+let heldLoaded = null;
 function drawHeld() {
   const box = $("heldbox"); if (!box) return;
   const H = PH && PH.held, seat = S && S.seat;
-  if (!H || !seat) { if (box.innerHTML) box.innerHTML = ""; return; }
-  const secs = H.seconds_left != null ? ` · ${Math.max(0, Math.ceil(H.seconds_left))}s` : "", asked = (H.waiting || []).includes(seat) && !H.paying;
+  if (!H || !seat) { box.classList.remove("asked"); if (box.innerHTML) box.innerHTML = ""; return; }
+  const mine = S.held && S.held.id === H.id ? S.held : null;     // whether THIS seat is asked, and with what: only its own state says
+  if (!mine && heldLoaded !== H.id) { heldLoaded = H.id; load().then(drawHeld); }
+  const secs = H.seconds_left != null ? ` · ${Math.max(0, Math.ceil(H.seconds_left))}s` : "", asked = !!(mine && mine.asked) && !H.paying;
+  const at = (H.targets || []).length ? ` targeting ${esc(H.targets.map(t => t.startsWith(seat + "'s ") ? "your " + t.slice(seat.length + 3) : t === seat ? "you" : t).join(", "))}` : "";
+  box.classList.toggle("asked", asked);      // pinned to the top while it waits on this seat: scrolled down in the hand, the button stays in view
   if (H.paying) {      // the answer was a counter "unless its controller pays": the caster decides (the choice is in the panel above); at zero it is countered
     const pc = ((S.pending_choices || []).find(c => c.source === H.spell) || {}).text || "", tax = (/pay (\{[^ ,]*)/i.exec(pc) || [])[1] || "";
     box.innerHTML = H.by === seat ? `<div class="alert" id="heldpanel"><b>${esc(H.spell)} is countered unless you pay${tax ? " " + esc(tax) : ""}.</b> Answer in "Your choice"${esc(secs)}: when the time runs out it is countered.</div>`
       : `<div class="alert">${esc(H.by)} is deciding whether to pay${esc(secs)} to keep ${esc(H.spell)}; at zero it is countered.</div>`;
     return; }
-  const stacky = c => [...(c.slots || []), ...((c.mode_slots || []).flat().filter(Boolean))].some(sl => sl && sl.zone === "stack");
-  const can = asked ? [...new Set((S.hand || []).filter(c => c.castable_now && stacky(c)).map(c => c.name))] : [];
-  box.innerHTML = asked ? `<div class="alert" id="heldpanel"><b>${esc(H.by)} casts ${esc(H.spell)}.</b> You may respond${esc(secs)}: ${can.length ? `cast ${esc(can.join(" or "))} at it (in your hand, below), or pass.` : "you have nothing to cast at it."}
+  const can = asked ? [...new Set(mine.can || [])] : [];
+  box.innerHTML = asked ? `<div class="alert" id="heldpanel"><b>${esc(H.by)} casts ${esc(H.spell)}${at}.</b> You may respond${esc(secs)}: ${can.length ? `cast ${esc(can.join(" or "))} (in your hand, below), or let it resolve.` : "let it resolve when you're ready."}
       <br><button class="gold big" data-heldpass>Pass: let it resolve</button></div>`
+    : (H.waiting || []).length && H.by !== seat ? `<div class="alert">${esc(H.by)}'s ${esc(H.spell)}${at} is waiting: ${esc(H.waiting.join(", "))} may respond${esc(secs)}.</div>`
     : H.by === seat && (H.waiting || []).length ? `<div class="alert">Your ${esc(H.spell)} is waiting: ${esc(H.waiting.join(", "))} may respond${esc(secs)}.</div>` : "";
 }
 function drawPrio() {
   const bar = document.querySelector(".u-bar"), mine = !!(PH && PH.passes && PH.passes.next && PH.passes.next.toLowerCase() === me().toLowerCase());
-  const heldAsks = !!(PH && PH.held && (PH.held.waiting || []).some(n => String(n).toLowerCase() === me().toLowerCase()) && !PH.held.paying);   // the held-spell panel's Pass is the one
+  const heldAsks = !!(PH && PH.held && S && S.held && S.held.id === PH.held.id && S.held.asked && !PH.held.paying);   // the held-spell panel's Pass is the one
   const blocksDue = !!(PH && PH.passes && PH.passes.decision === "blocks") || heldAsks;   // v6c: the block panel (or the held-spell panel) is that prompt; no pass chip beside it
   const chip = mine && !blocksDue && PH.player && PH.player.toLowerCase() !== me().toLowerCase();
   $("pass").style.display = mine && !chip && !blocksDue ? "" : "none";

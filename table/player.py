@@ -2345,16 +2345,17 @@ class VirtualPlayer:
         if re.search(r"Distribute two \+1/\+1 counters among one or two target creatures", t, re.I) and aim:
             picks = [a_ for a_ in aim if "perm" in a_]
             aim.clear()
-            if not picks:
-                return ["No target."]
             if len(picks) == 1:
                 picks = picks * 2
+            picks = [a_ for a_ in picks if not a_.get("gone")]  # a counter meant for a target that is illegal now is lost, not moved
+            if not picks:
+                return ["No target."]
             for a_ in picks:
                 a_["perm"].counters += 1
             return [f"{a_['owner'].shown(a_['perm'])} gets a +1/+1 counter." for a_ in picks]
         if re.search(r"Target creature you control fights up to one target creature an opponent controls", t, re.I) and len(aim) >= 2:
             me_, foe_ = aim.pop(0), aim.pop(0)
-            if "perm" not in foe_ or me_["perm"] not in me_["owner"].battlefield or foe_["perm"] not in foe_["owner"].battlefield:
+            if "perm" not in foe_ or me_.get("gone") or foe_.get("gone") or me_["perm"] not in me_["owner"].battlefield or foe_["perm"] not in foe_["owner"].battlefield:
                 return ["Nothing to fight."]
             p_, q_ = me_["owner"].stats(me_["perm"])[0], foe_["owner"].stats(foe_["perm"])[0]
             dt1, dt2 = "Deathtouch" in me_["owner"].kws(me_["perm"], my_turn=True), "Deathtouch" in foe_["owner"].kws(foe_["perm"])
@@ -2365,6 +2366,8 @@ class VirtualPlayer:
             if not aim or "perm" not in aim[0]:
                 return None
             a = aim.pop(0)
+            if a.get("gone"):
+                return [f"{a['gone']}: that land stays."]
             return a["owner"].move(f"#{a['perm'].id}", "graveyard")
         shape = effect_shape(t)
         if shape is None:
@@ -2529,9 +2532,9 @@ class VirtualPlayer:
         aim.clear()
         said = []
         for a in biters:
-            if foe["perm"] not in foe["owner"].battlefield:
+            if foe.get("gone") or foe["perm"] not in foe["owner"].battlefield:
                 break
-            if a["perm"] in a["owner"].battlefield:
+            if not a.get("gone") and a["perm"] in a["owner"].battlefield:
                 said += foe["owner"].deal_damage(foe["perm"], a["owner"].stats(a["perm"])[0],
                                                  deathtouch="Deathtouch" in a["owner"].kws(a["perm"], my_turn=True),
                                                  source=a["owner"].shown(a["perm"]))
@@ -2541,6 +2544,8 @@ class VirtualPlayer:
         """The aimed effect, with the riders of its sentence around it (see RIDER), and the last thing aimed at remembered."""
         who = self._subject(src)
         p, owner = a.get("perm"), a.get("owner")
+        if a.get("gone"):                                   # illegal since it was named (a response): nothing happens to it
+            return [f"{who}: {a['gone']}, so nothing happens to that target."]
         if p is None or owner is None or p not in owner.battlefield or shape[0] == "sacrifice":
             return self._aimed0(src, shape, text, a)
         self.__dict__["last_target"] = (p, owner)
@@ -3997,9 +4002,22 @@ class VirtualPlayer:
         c = h["card"]
         if h.get("is_cmdr"):
             self.cmdr_in_zone = True
-        elif not h.get("beam"):
+        elif h.get("beam"):
+            self.exile_zone().append(c)                     # a beamed spell is exiled, countered or not: never nowhere
+        else:
             self.graveyard.append(c)
         return [f"{self.name}'s {c['name']} is countered" + (f" by {by}" if by else "") + (": it goes to the graveyard without resolving." if not h.get("is_cmdr") and not h.get("beam") else ".")]
+
+    def fizzle_held(self, why: str) -> list[str]:
+        """Every target of the held spell is illegal now: it does nothing and leaves for the graveyard (a commander to the command zone, a
+        beamed spell to exile)."""
+        h = self.__dict__.get("held_spell")
+        if h is None:
+            return []
+        c = h["card"]
+        self.counter_held()
+        where = "returns to the command zone" if h.get("is_cmdr") else "is exiled" if h.get("beam") else "goes to the graveyard"
+        return [f"{c['name']} fizzles ({why}): it {where} without resolving."]
 
     def held_tax(self, cost: str, by: str = "") -> list[str]:
         """"Counter target spell unless its controller pays {N}": this seat pays (it chose to, or an engine seat that can)."""

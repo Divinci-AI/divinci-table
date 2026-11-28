@@ -457,7 +457,7 @@ def zone_candidates(seat_name: str, slot: dict) -> list[dict]:
     return out
 
 
-def aim_refusal(seat_name: str, slot: dict, owner, p) -> str | None:
+def aim_refusal(seat_name: str, slot: dict, owner, p, ward: bool = True) -> str | None:
     """Why this permanent can't be aimed at by that slot, or None. A face-down creature is a creature; a hexproof one only its controller's."""
     kinds = slot.get("kinds") or ["Creature"]
     # what it is NOW (player.type_refusal, the same check the engine makes again when the effect resolves): face down it is a creature and nothing
@@ -474,7 +474,7 @@ def aim_refusal(seat_name: str, slot: dict, owner, p) -> str | None:
         return f"{owner.shown(p)} isn't attacking or blocking"
     if owner.name != seat_name and "Hexproof" in owner.kws(p):
         return f"{owner.shown(p)} has hexproof"
-    if owner.name != seat_name and owner.name not in teammates(seat_name) and seat_name in VPS:
+    if ward and owner.name != seat_name and owner.name not in teammates(seat_name) and seat_name in VPS:
         w_ = __import__("player").ward_cost(p)
         if w_ and VPS[seat_name].plan_payment("{%d}" % w_) is None:
             return f"{owner.shown(p)} has ward {{{w_}}}: you can't pay it right now"
@@ -547,7 +547,7 @@ def resolve_aim(seat_name: str, slots: list, wanted: list, pilot: bool):
                 aim.append({"spell": o_.__dict__["held_spell"]["card"], "owner": o_})
                 continue
             zone_ = {"graveyard": o_.graveyard, "hand": o_.hand, "library": o_.library}[slot["zone"]]
-            aim.append({"card": next(c_ for c_ in zone_ if c_["name"] == nm_), "owner": o_})
+            aim.append({"card": next(c_ for c_ in zone_ if c_["name"] == nm_), "owner": o_, "slot": slot})
             continue
         if w.get("player"):
             if not slot.get("player_ok"):
@@ -576,7 +576,7 @@ def resolve_aim(seat_name: str, slots: list, wanted: list, pilot: bool):
         if why:
             raise IllegalAction(f"{why}. Nothing was paid")
         picked.append(p)
-        aim.append({"perm": p, "owner": o})
+        aim.append({"perm": p, "owner": o, "slot": slot})
     return aim
 
 
@@ -837,7 +837,7 @@ _legal_actions_before_v6c = legal_actions
 
 
 def legal_actions(sn: str) -> dict:                  # noqa: F811 — v6c: the same list, put right for combat (combat_legal)
-    return combat_legal(sn, _legal_actions_before_v6c(sn))
+    return held_legal(sn, combat_legal(sn, _legal_actions_before_v6c(sn)))
 
 
 def on_turn(name: str | None) -> bool:
@@ -1205,9 +1205,10 @@ def restore(path: str):
     top = max([p.id for v in VPS.values() for p in v.battlefield] + [0])
     import itertools
     player._ids = itertools.count(top + 1)            # new permanents never reuse a restored id
+    held_clear()
     for v_ in VPS.values():                           # a spell that was waiting on a response when the table stopped: the window is gone, it resolves
-        if v_.__dict__.get("held_spell"):
-            print(f"restore: {v_.name}'s held {v_.__dict__['held_spell']['card']['name']} resolves: {v_.release_held()}", flush=True)
+        if v_.__dict__.get("held_spell"):             # (its targets are checked, as when any window closes)
+            print(f"restore: {v_.name}'s held {v_.__dict__['held_spell']['card']['name']} resolves: {held_resolve(v_.name)[0]}", flush=True)
     migrate_charge_lines()
     WAIT_SINCE.clear(); WAIT_SAID.clear(); PASS.update(key=None, passed=[], waiting_on=None, since=time.time())      # nothing is "still waiting" from before the stop
     emit("table-note", kind="host", text=f"The table was restored from a save ({time.strftime('%H:%M:%S')}). Anything said or waited on before it is gone.")      # R12
@@ -2740,7 +2741,8 @@ def game_over_cleanup():
     """M24: once the game is over nothing is owed any more. Open questions, a combat in progress and any priority window are dropped, with
     one public line when there was something to drop."""
     with VP_LOCK:
-        n = 0
+        n = int(HELD.get("seat") is not None)
+        held_drop()                                     # (a spell still waiting never resolves into a finished game)
         for v in VPS.values():
             n += len(v.__dict__.get("pending_choices") or []) + bool(v.__dict__.get("pending_surveil")) + bool(v.__dict__.get("pending_scry"))
             v.__dict__["pending_choices"] = []
@@ -3957,6 +3959,10 @@ def rewind_to(t: dict, by: str) -> tuple[int, dict]:
         PASS.update(key=None, passed=[])               # v6c: the round of the step it returns to starts again (the window after blocks reads it),
         AI_OPENED["key"] = None                        # and is announced again
         _pl.DIED_THIS_TURN[0], _pl.DEATH_TICK[0] = d["died"], d["tick"]
+        held_clear()                                   # BACK ends any response window: a spell cast since is back in its owner's hand
+        for v_ in VPS.values():
+            if v_.__dict__.get("held_spell"):          # (a point saved while one was waiting: it resolves, as after a restart)
+                held_resolve(v_.name)
         key_ = (PHASE["player"], PHASE["step"])
         agent_ = is_bot(key_[0]) or played_by(key_[0]).get("kind") in FIRSTPICK_AUTO_KINDS
         PASS.update(key=key_, waiting_on=None, since=time.time(), by_hand=left_ != key_[0] or agent_)   # (pass_by_hand)
@@ -4821,7 +4827,7 @@ def table_reset_for_new_game():
     TURN_END.update(key=None, at=0.0)
     HIGHROLL.clear(); HIGHROLL["mode"] = None              # the last game's roll (the caller writes what decided THIS game's first player)
     CEREMONY["on"] = False
-    HELD.update(seat=None, name=None, waiting=set(), until=0.0, why=[])    # a spell waiting on responses (its id keeps counting)
+    held_clear()                                           # a spell waiting on responses (its id keeps counting)
     WAIT_SINCE.clear(); WAIT_SAID.clear(); REFUSED_SEEN.clear()
     REWIND.clear(); BACK_REQ.clear(); ACT_STARTS.clear()   # BACK must never reach into the last game
     SPECTATE.clear()                                       # /watch: the last game's boards are not this game's "one turn behind"
@@ -5348,33 +5354,190 @@ def hit_someone(source_seat: str, who: str, n: int, source: str, verb: str = "de
 # for, off the hand, not yet resolved. Those opponents are told and answer: cast the counterspell at it, or Pass. When they have all passed (or
 # RESPOND_SECS ran out) it resolves exactly as it would have; countered, it goes to the graveyard unresolved. One spell at a time, no nesting:
 # what is cast during a hold resolves at once (a counterspell can't be countered back), and nothing else at the table moves until it is settled.
+# 2026-11-28: the same window opens when a pilot's spell TARGETS an opposing pilot or one of their permanents and that player could cast
+# something at instant speed right now (an instant or a flash card they can pay for, with something legal to aim it at). The response
+# resolves first; then the held spell checks its targets again (held_check). The host can end a window early: POST /api/held/release.
 HELD: dict = {"seat": None, "name": None, "waiting": set(), "until": 0.0, "id": 0, "why": []}
 RESPOND_SECS = float(os.environ.get("TABLE_RESPOND_SECS") or 20.0)
 
 
 def counter_holders(caster: str, card: dict) -> list[str]:
     """The pilot seats, opponents of `caster`, that hold a card they could cast right now to counter this spell."""
-    import player as _pl
     if os.environ.get("TABLE_RESPOND") == "off" or "Land" in (card.get("types") or []):
         return []
-    out = []
     team = {caster, *teammates(caster)}
-    for n, v in VPS.items():
-        if n in team or n not in PILOTS or is_out(n):
+    return [n for n in VPS if n not in team and n in PILOTS and not is_out(n) and counter_cards(n, card)]
+
+
+def counter_cards(seat_name: str, card: dict) -> list[str]:
+    """The counterspells this seat could cast right now at that spell (kicked, where only the kicked one can name it). PRIVATE to the seat."""
+    import player as _pl
+    v, out = VPS[seat_name], []
+    for o in [*v.castable(), *v.exile_castable()]:
+        c = o[1]
+        fast = "Instant" in (c.get("types") or []) or "Flash" in _pl.printed_keywords(c)
+        if not fast or o[3]:
             continue
-        for o in [*v.castable(), *v.exile_castable()]:
-            c = o[1]
-            fast = "Instant" in (c.get("types") or []) or "Flash" in _pl.printed_keywords(c)
-            if not fast or o[3]:
-                continue
-            texts = [m_ for m_ in (_pl.modal_options(c) or (0, []))[1]] or [re.sub(r"\s*\([^)]*\)", "", x) for x in (c.get("text") or "").split("\n")]
-            k_ = _pl.kicker_of(c)
-            if k_ and k_[0] == "mana" and v.plan_payment((c.get("manaCost") or "") + k_[1], spend=_pl.spend_on("cast", c)) is not None:
-                texts.append(_pl.kicked_text(c.get("text") or "", True))       # Highly Illogical kicked: any spell
-            if any(sl.get("zone") == "stack" and spell_fits(sl, card) for t_ in texts for sl in _pl.card_slots({"name": c["name"], "types": ["Instant"]}, t_)):
-                out.append(n)
-                break
+        texts = [m_ for m_ in (_pl.modal_options(c) or (0, []))[1]] or [re.sub(r"\s*\([^)]*\)", "", x) for x in (c.get("text") or "").split("\n")]
+        k_ = _pl.kicker_of(c)
+        if k_ and k_[0] == "mana" and v.plan_payment((c.get("manaCost") or "") + k_[1], spend=_pl.spend_on("cast", c)) is not None:
+            texts.append(_pl.kicked_text(c.get("text") or "", True))       # Highly Illogical kicked: any spell
+        if any(sl.get("zone") == "stack" and spell_fits(sl, card) for t_ in texts for sl in _pl.card_slots({"name": c["name"], "types": ["Instant"]}, t_)):
+            out.append(c["name"])
     return out
+
+
+def instant_answers(seat_name: str, spell: dict) -> list[str]:
+    """The names of the instants and flash cards this seat could cast right now while `spell` waits: paid for by its untapped mana, with
+    something legal to aim at (a counterspell must be able to name that spell). PRIVATE to the seat: never put this in anything public."""
+    import player as _pl
+    v = VPS[seat_name]
+    fits = lambda sl: bool(sl.get("optional")) or (spell_fits(sl, spell) if sl.get("zone") == "stack" else bool(aim_candidates(seat_name, sl)))
+    out = []
+    for o in [*v.castable(), *v.exile_castable()]:
+        c = o[1]
+        instant = "Instant" in (c.get("types") or [])
+        if o[3] or not (instant or "Flash" in _pl.printed_keywords(c)):
+            continue
+        if instant:
+            spec = _pl.modal_options(c)
+            if spec:
+                if sum(all(fits(sl) for sl in _pl.card_slots(c, m_)) for m_ in spec[1]) < spec[0]:
+                    continue
+            elif not all(fits(sl) for sl in _pl.card_slots(c)):
+                continue
+        out.append(c["name"])
+    return list(dict.fromkeys([*out, *counter_cards(seat_name, spell)]))
+
+
+def targeted_seats(caster: str, aim: list | None, aura=None) -> list[str]:
+    """The opposing pilots a spell is aimed at: themselves, or the controller of a permanent it names (an Aura: of what it goes on)."""
+    team = {caster, *teammates(caster)}
+    hit = []
+    for a in [*(aim or []), *([{"perm": aura}] if aura is not None else [])]:
+        if a.get("player"):
+            hit.append(a["player"])
+        elif a.get("perm") is not None:
+            hit += [n for n, v in VPS.items() if any(q is a["perm"] for q in v.battlefield)]
+    return [n for n in dict.fromkeys(hit) if n not in team and n in PILOTS and not is_out(n)]
+
+
+def response_holders(caster: str, card: dict, aim: list | None = None, aura=None) -> list[str]:
+    """Who the spell waits for: every opponent holding a counterspell for it, and every opponent it targets who can cast at instant speed."""
+    if os.environ.get("TABLE_RESPOND") == "off" or "Land" in (card.get("types") or []):
+        return []
+    out = counter_holders(caster, card)
+    return out + [n for n in targeted_seats(caster, aim, aura) if n not in out and instant_answers(n, card)]
+
+
+def aura_aim(caster: str, card: dict, on) -> object | None:
+    """The permanent an Aura being cast names (any battlefield), or None."""
+    from player import IllegalAction
+    if not on or "Aura" not in (card.get("subtypes") or []):
+        return None
+    try:
+        return VPS[caster].perm_any_board(str(on))          # the same lookup the cast itself makes
+    except IllegalAction:
+        return None
+
+
+def target_words(caster: str, aim: list | None, aura=None) -> list[str]:
+    """The public words for what a spell is aimed at (a face-down permanent is never named)."""
+    out = []
+    for a in [*(aim or []), *([{"perm": aura}] if aura is not None else [])]:
+        if a.get("player"):
+            out.append(a["player"])
+            continue
+        p = a.get("perm")
+        o = next((v for v in VPS.values() if p is not None and any(q is p for q in v.battlefield)), None)
+        if o is not None:
+            a["label"] = o.shown(p)
+            out.append(f"{o.name}'s {a['label']}" if o.name != caster else f"their own {a['label']}")
+    return out
+
+
+def held_check(caster: str) -> str | None:
+    """The held spell is about to resolve: its targets are checked again, as they are NOW. A target that has left, gained hexproof or no
+    longer fits the card is marked gone (the effect on it does nothing). Returns why the whole spell fizzles, or None: an instant or sorcery
+    fizzles when none of its targets is still legal; an Aura when what it goes on is not."""
+    v = VPS[caster]
+    h = v.__dict__.get("held_spell")
+    if h is None:
+        return None
+    team = {caster, *teammates(caster)}
+    card = h["card"]
+    on = lambda p: next((o for o in VPS.values() if not is_out(o.name) and any(q is p for q in o.battlefield)), None)
+    aura = h.get("aura")
+    if aura is not None:
+        o = on(aura)
+        if o is None:
+            return "what it would enchant is gone"
+        if o.name not in team and "Hexproof" in o.kws(aura):
+            return f"{o.shown(aura)} has hexproof"
+        if not __import__("player").is_hostile_aura(card) and not v.aura_target_ok(aura, card):
+            return f"it can't enchant {o.shown(aura)} any more"
+    total, gone = 0, []
+    for a in h.get("aim") or []:
+        slot = a.get("slot") or {}
+        why = None
+        if a.get("player"):
+            why = f"{a['player']} is out of the game" if is_out(a["player"]) else None
+        elif a.get("perm") is not None:
+            p = a["perm"]
+            o = on(p)
+            if o is None:
+                why = f"{a.get('label') or 'that permanent'} is gone"
+            else:
+                a["owner"] = o
+                why = aim_refusal(caster, slot, o, p, ward=False)
+                if why is None and ((slot.get("side") == "own" and o.name != caster) or (slot.get("side") == "opp" and o.name in team)):
+                    why = f"{o.shown(p)} changed controller"
+        elif a.get("card") is not None and slot.get("zone") == "graveyard":
+            if not any(c is a["card"] for c in a["owner"].graveyard):
+                why = f"{a['card']['name']} has left the graveyard"
+        else:
+            continue
+        total += 1
+        if why:
+            a["gone"] = why
+            gone.append(why)
+    spell = "Instant" in (card.get("types") or []) or "Sorcery" in (card.get("types") or [])
+    return "; ".join(dict.fromkeys(gone)) if spell and total and len(gone) == total else None
+
+
+def held_resolve(caster: str) -> tuple[list[str], bool]:
+    """Resolve (or fizzle) a seat's held spell: (the lines the table hears, whether it fizzled)."""
+    v = VPS[caster]
+    try:
+        why = held_check(caster)
+    except Exception as e:                            # noqa: BLE001 — a check that fails must never leave the spell stuck: it resolves
+        print(f"held_check: {e}", file=sys.stderr, flush=True)
+        why = None
+    return (v.fizzle_held(why), True) if why else (v.release_held(), False)
+
+
+def held_clear():
+    """Forget the window (the id keeps counting, so an old timer can't act on a new one)."""
+    HELD.update(seat=None, name=None, waiting=set(), until=0.0, why=[], after={}, responded=set(), targets=[])
+
+
+def held_drop():
+    """The game is over, or the caster is out of it: a waiting spell goes to the graveyard, unresolved, and the window closes."""
+    for v in VPS.values():
+        if v.__dict__.get("held_spell"):
+            v.counter_held()
+    held_clear()
+
+
+def held_private(sn: str) -> dict | None:
+    """What a seat's own state says about the window: whether IT is asked, and what it could cast. Nobody else reads this."""
+    caster = HELD.get("seat")
+    v = VPS.get(caster)
+    h = v.__dict__.get("held_spell") if v is not None else None
+    if h is None:
+        return None
+    asked = sn in HELD["waiting"]
+    return {"id": HELD["id"], "asked": asked, "can": instant_answers(sn, h["card"]) if asked else []}
 
 
 def held_audience(caster: str | None = None) -> list[str]:
@@ -5391,20 +5554,21 @@ def held_audience(caster: str | None = None) -> list[str]:
 def held_public() -> dict:
     v_ = VPS.get(HELD["seat"])
     paying = bool(v_ and any(x.get("kind") == "option" and (x.get("then") or {}).get("tax") for x in v_.__dict__.get("pending_choices") or []))
-    return {"by": HELD["seat"], "spell": HELD["name"], "waiting": held_audience() or ([HELD["seat"]] if paying else []), "mv": HELD.get("mv", 0),
+    return {"id": HELD["id"], "targets": list(HELD.get("targets") or []), "by": HELD["seat"], "spell": HELD["name"], "waiting": held_audience() or ([HELD["seat"]] if paying else []), "mv": HELD.get("mv", 0),
             **({"paying": True, "note": f"{HELD['seat']} decides whether to pay; at zero the spell is countered"} if paying else {}),
             "seconds_left": round(max(0.0, HELD["until"] - time.time()), 1)}
 
 
-def held_open(caster: str, card: dict, holders: list, after: dict):
+def held_open(caster: str, card: dict, holders: list, after: dict, targets: list | None = None):
     """A pilot's spell is held for these seats' answer. `after`: what the cast route still owes once it resolves (the by-hand note, a wipe's attention)."""
     HELD.update(mv=float(card.get("manaValue") or 0))
-    HELD.update(seat=caster, name=card["name"], waiting=set(holders), until=time.time() + RESPOND_SECS, id=HELD["id"] + 1, after=after, responded=set())
+    HELD.update(seat=caster, name=card["name"], waiting=set(holders), until=time.time() + RESPOND_SECS, id=HELD["id"] + 1, after=after, responded=set(), targets=list(targets or []))
     hid = HELD["id"]
+    at = f" targeting {', '.join(targets)}" if targets else ""
     for n in holders:
         emit("attention", kind="respond", addressee=n, by=caster, spell=card["name"], seconds=RESPOND_SECS, mv=float(card.get("manaValue") or 0),
-             text=f"{caster} casts {card['name']}. You may respond now (cast a counterspell at it), or Pass to let it resolve.")
-    emit("held", by=caster, spell=card["name"], waiting=held_audience(caster), seconds=RESPOND_SECS)
+             text=f"{caster} casts {card['name']}{at}. You may respond now (cast an instant or flash card), or Pass to let it resolve.")
+    emit("held", by=caster, spell=card["name"], waiting=held_audience(caster), seconds=RESPOND_SECS, targets=list(targets or []))
 
     def late():
         with VP_LOCK:
@@ -5427,8 +5591,12 @@ def held_progress(force: bool = False):
     v = VPS.get(caster)
     after = HELD.get("after") or {}
 
-    def close():
-        HELD.update(seat=None, name=None, waiting=set(), until=0.0, after={}, responded=set())
+    close = held_clear
+    HELD["waiting"] = {n for n in HELD["waiting"] if n in VPS and not is_out(n)}       # a seat that has lost has nothing to answer
+    if v is not None and is_out(caster) and v.__dict__.get("held_spell") is not None:
+        held_drop()
+        settle_and_drain()
+        return
 
     if v is None or v.__dict__.get("held_spell") is None:           # countered (or the seat is gone)
         emit("held", by=caster, spell=HELD.get("name"), countered=True)
@@ -5447,15 +5615,17 @@ def held_progress(force: bool = False):
         return
     if HELD["waiting"] and not force and time.time() < HELD["until"]:
         return
-    if not force and any(VPS[n].__dict__.get("pending_choices") for n in HELD.get("responded") or () if n in VPS and not is_out(n)):
+    if not force and any(any(VPS[n].__dict__.get(k_) for k_ in ("pending_choices", "pending_surveil", "pending_scry"))
+                         for n in HELD.get("responded") or () if n in VPS and not is_out(n)):
         return                                          # a response is still being made (Wesley's modes, a counterspell's target)
     name = HELD.get("name")
     close()
-    for line in v.release_held():
+    lines, fizzled = held_resolve(caster)
+    for line in lines:
         emit("say", speaker=caster, text=line, action="cast", speech=spoken(line))
-    if after.get("note"):
+    if after.get("note") and not fizzled:
         note_manual(v, name)
-    if after.get("wipe"):
+    if after.get("wipe") and not fizzled:
         for n in list(VPS):
             emit("attention", kind="removal", text=f"{caster} casts {name}.", addressee=n, spell=name, effect=after["wipe"], target="all")
     settle_and_drain()
@@ -5465,7 +5635,35 @@ def held_progress(force: bool = False):
                 NOTED.add((v_.name, t_, v_.turn))
                 emit("table-note", seat=v_.name, text=f"By hand: {t_}")
         v_.todo.clear()
-    emit("held", by=caster, spell=name, resolved=True)
+    emit("held", by=caster, spell=name, resolved=True, **({"fizzled": True} if fizzled else {}))
+
+
+def held_release_request() -> tuple[int, dict]:
+    """The host ends the window now (the player asked is away): as when its time runs out. An unpaid "unless you pay" is not paid."""
+    with VP_LOCK:
+        if HELD.get("seat") is None:
+            return 409, {**phase_public(), "error": "no spell is waiting on a response"}
+        emit("say", speaker="Table", text=f"The host ends the wait: {HELD['name']} goes ahead.", action="host", auto=True)
+        held_progress(force=True)
+    snapshot()
+    return 200, phase_public()
+
+
+def held_legal(sn: str, out: dict) -> dict:
+    """The legal list of a seat that is asked to respond: what it can do at instant speed, and Pass."""
+    if HELD.get("seat") is None or sn not in HELD.get("waiting", ()) or not isinstance(out.get("actions"), list) \
+            or VPS[sn].__dict__.get("pending_choices"):
+        return out
+    import player as _pl
+    v = VPS[sn]
+    fast = {c["name"] for c in [*v.hand, *v.impulse_cards()] if "Instant" in (c.get("types") or []) or "Flash" in _pl.printed_keywords(c)}
+    keep = [a for a in out["actions"] if a["action"] in ("activate", "turn-up", "say", "choose")
+            or (a["action"] == "cast" and a["body"].get("name") in fast)]
+    keep.append({"action": "pass", "body": {"seat": sn, "player": PHASE.get("player"), "step": STEPS[PHASE["step"]]},
+                 "why": f"let {HELD['seat']}'s {HELD['name']} resolve"})
+    out["actions"] = keep
+    out["note"] = f"{HELD['seat']}'s {HELD['name']} is waiting for your response: cast something now, or pass"
+    return out
 
 
 def held_gate(sn: str, act: str):
@@ -5486,6 +5684,8 @@ def held_gate(sn: str, act: str):
             return 200, {"ok": True, "said": [], "responded": "pass", "public": VPS[sn].public()}
         if act in ("say", "choose", "life", "manual", "surveil", "scry", "swap"):
             return None
+        if sn != caster and sn not in teammates(caster) and sn in PILOTS and act in ("tap", "untap"):
+            return None                                 # tapping mana by hand to pay for the response
         if sn != caster and sn not in teammates(caster) and sn in PILOTS and act in ("cast", "activate", "turn-up"):
             return None                                 # an opponent's response (a counterspell names the held spell as its target)
         who = ", ".join(held_audience()) or caster
@@ -6888,6 +7088,7 @@ class H(BaseHTTPRequestHandler):
                     for sl in bc_.get("slots") or []:
                         sl["options"] = aim_candidates(sn, sl)
                 v["pending_choices"] = [{**x, "slot": {**x["slot"], "options": aim_candidates(sn, x["slot"])}} for x in v.get("pending_choices") or []]
+                v["held"] = held_private(sn)                # whether THIS seat is asked to respond, and with what
                 v["attacked_ids"] = sorted(ATTACKED.get("ids") or []) if ATTACKED.get("key") == (sn, VPS[sn].turn) else []
                 try:
                     annotate_legality(sn, v)                # T18: can / why_not on every button of this seat's own state
@@ -7351,6 +7552,11 @@ class H(BaseHTTPRequestHandler):
                         return self._send(409, {"error": "that line names a card still in the seat's hand"})
                 return self._send(200, emit("captain", seat=cseat, captain=str(b.get("captain", ""))[:60],
                                             text=text, audio="/captains/" + audio))
+            if self.path == "/api/held/release":           # the host: stop waiting for a response to a held spell
+                self._json()
+                if not self._brain_ok():
+                    return self._send(403, {"error": "brain token required"})
+                return self._send(*held_release_request())
             if self.path == "/api/phase/hold":             # {"on": true, "by": "Sam"}: freeze NEXT for everyone
                 b = self._json()
                 HOLD.update(on=bool(b.get("on", not HOLD["on"])), by=str(b.get("by", ""))[:30])
@@ -7921,6 +8127,7 @@ class H(BaseHTTPRequestHandler):
                     BOARD.update(cards=[], missing={})
                 if VPS:
                     with VP_LOCK:
+                        held_clear()
                         reshuffle_all()                            # every AI seat: a new game
                     emit("fair", kind="sealed", **fair_public())
                 print("table reset", flush=True)
@@ -8276,7 +8483,11 @@ class H(BaseHTTPRequestHandler):
                                 # refuses, naming what it could aim at, before anything is paid (a hostile spell is never aimed for anyone)
                                 aim = resolve_aim(VP.name, slots_, [], True)
                     hc_ = VPS[VP.name].commander if b.get("commander") else hc
-                    holders_ = counter_holders(VP.name, hc_) if (b.get("_pilot") and hc_ is not None and not HELD.get("seat")) else []
+                    holders_, aura_, targets_ = [], None, []
+                    if b.get("_pilot") and hc_ is not None and not HELD.get("seat"):       # (no nesting: a response resolves at once)
+                        aura_ = aura_aim(VP.name, hc_, b.get("on"))
+                        holders_ = response_holders(VP.name, hc_, aim, aura_)
+                        targets_ = target_words(VP.name, aim, aura_) if holders_ else []
                     said = VP.manual_cast(b["name"], on=b.get("on"), role_on=b.get("role_on"), modes=b.get("modes"),
                                           targets=legacy, commander=bool(b.get("commander")),
                                           x=int(b.get("x") or 0), discount=int(b.get("discount") or 0),
@@ -8287,6 +8498,8 @@ class H(BaseHTTPRequestHandler):
                     if ward_due(VP.name, aim):
                         said = [f"Ward: I pay {{{ward_due(VP.name, aim)}}} more. " + (said[0] if isinstance(said, list) else said), *(said[1:] if isinstance(said, list) else [])]
                     held_ = VPS[VP.name].__dict__.get("held_spell") if holders_ else None
+                    if held_ is not None:
+                        held_["aura"] = aura_
                     if held_ is None:
                         note_manual(VP, b["name"])
                     cast_card_ = held_["card"] if held_ else next((x for x in [*VP.graveyard[-2:], *(p_.card for p_ in VP.battlefield[-3:] if not p_.face_down)] if x["name"].lower().startswith(str(b["name"]).lower())), None)
@@ -8297,7 +8510,7 @@ class H(BaseHTTPRequestHandler):
                     import oracle
                     if held_ is not None:                    # it waits for a response: what follows its resolution is owed when it resolves
                         eff_ = oracle.effect(str(b["name"]))
-                        held_open(VP.name, held_["card"], holders_, {"note": True, "wipe": eff_ if eff_ in ("wipe", "exile-all", "bounce-all") else None})
+                        held_open(VP.name, held_["card"], holders_, {"note": True, "wipe": eff_ if eff_ in ("wipe", "exile-all", "bounce-all") else None}, targets=targets_)
                         private["held"] = held_public()
                     elif oracle.effect(str(b["name"])) in ("wipe", "exile-all", "bounce-all"):
                         # A wipe cast by one seat hits EVERY seat's board, its own too. The AI seats are virtual, so each is told

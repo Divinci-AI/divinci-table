@@ -156,7 +156,8 @@
     // /hand has no status line of its own: the pass clock (a seat that doesn't answer is passed for when it runs out) shows here
     const clock = here === "/hand" && ps.next && ps.seconds_left != null ? ` (${Math.ceil(ps.seconds_left)}s)` : "";
     let main = "";
-    if (!p.player) main = p.mulligan && p.mulligan.on ? `<span class="w">opening hands: waiting on ${E((p.mulligan.waiting || []).join(", "))}</span>` : `<button data-s="next">START ▸</button>`;
+    if (p.held && !p.held.paying && here === "/hand") main = `<span class="w">${(p.held.waiting || []).includes(me2) ? "respond, or pass, at the top" : "waiting on a response"}</span>`;   // the held-spell panel is the one prompt
+    else if (!p.player) main = p.mulligan && p.mulligan.on ? `<span class="w">opening hands: waiting on ${E((p.mulligan.waiting || []).join(", "))}</span>` : `<button data-s="next">START ▸</button>`;
     else if (ps.next && ps.next === me2) main = `<button data-s="next"${clock ? ' title="when the time runs out the table passes for you"' : ""}>✋ ${left > 1 || pilot ? "Pass" : "NEXT"}${clock} ▸</button>`;
     else if (ps.next) main = `<span class="w">waiting on ${E(ps.next)}${clock}</span>`;
     else if (p.player === me2 && pilot) main = (here === "/hand" ? "" : `<a class="tbs-a" href="/hand">Hand ▸</a>`) +
@@ -207,14 +208,14 @@
     const p = PI, me2 = seatName(), m = autoMode();
     if (!p || !me2 || !p.player || m === "off") return;
     const ps = p.passes || {};
-    if (p.player === me2 || ps.next !== me2 || p.hold || p.open_questions) return;
+    if (p.player === me2 || ps.next !== me2 || p.hold || p.held || p.open_questions) return;   // (a spell held for an answer is never auto-passed)
     if (m === "others-no-combat" && COMBAT_STEPS.includes(p.step)) return;
     const k = [p.player, p.index, p.step, (ps.passed || []).length].join("|");
     if (k === lastAuto) return;
     lastAuto = k;
     autoAt = Date.now() + AUTO_DELAY; clearTimeout(autoT);         // a few seconds first: time to look, and to respond
     autoT = setTimeout(() => { autoAt = 0; const q = PI, qs = (q && q.passes) || {};
-      if (q && [q.player, q.index, q.step, (qs.passed || []).length].join("|") === k && qs.next === seatName()) stripAct("next"); }, AUTO_DELAY);
+      if (q && !q.held && [q.player, q.index, q.step, (qs.passed || []).length].join("|") === k && qs.next === seatName()) stripAct("next"); }, AUTO_DELAY);
     say2(`auto-passing in ${AUTO_DELAY / 1000}s: click anywhere to stop`);
   }
   addEventListener("pointerdown", e => {                            // any click while it counts down holds it for this step
