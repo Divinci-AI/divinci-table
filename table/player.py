@@ -512,6 +512,10 @@ TYPE_CHECKED = frozenset({"destroy", "damage", "damage-x", "damage-types", "exil
                           "unblockable", "exile-with", "gain-control"})
 
 
+# The aimed effects that hurt what they are aimed at (a slot that may name another seat's permanent is marked "hostile": card_slots).
+HOSTILE = frozenset({"damage", "damage-x", "damage-types", "destroy", "exile", "exile-with", "tuck", "bounce", "shrink-etb", "stun", "tap", "no-block"})
+
+
 def type_refusal(p, kinds) -> str | None:
     """Why permanent p isn't one of `kinds` right now, or None. Its CURRENT types (Perm.types: a Spacecraft is an artifact creature only at its
     station threshold); a face-down card is a 2/2 creature and nothing else; "Spacecraft" in kinds ("target creature or Spacecraft") is the subtype."""
@@ -638,6 +642,9 @@ def card_slots(card: dict, mode_text: str | None = None) -> list[dict]:
     # the trigger's "up to one" and enters triggers are optional; a spell's own target is what makes it castable
     is_spell = "Instant" in (card.get("types") or []) or "Sorcery" in (card.get("types") or [])
     slot["optional"] = not is_spell or "up to one" in text
+    if slot["side"] != "own" and (kind in HOSTILE or (kind == "pump" and m.group("bp").startswith("-"))):
+        slot["hostile"] = True                             # it hurts what it aims at: the opponents' are listed first, and none is chosen for the player
+        slot["card"] = card.get("name")
     out = [slot]
     if re.search(r"Destroy target land you control", text):
         out.append({"side": "own", "kinds": ["Land"], "optional": False, "label": "a land of yours to destroy"})
@@ -810,6 +817,15 @@ class VirtualPlayer:
         """Cards this seat exiled face up from its own library. Public: every seat may see them (they were exiled face up)."""
         return self.__dict__.setdefault("exile", [])
 
+    def leave_exile(self, card: dict) -> bool:
+        """Take that very card (one occurrence) out of this seat's exile. False: it is not there any more."""
+        ex = self.exile_zone()
+        i = next((k for k in range(len(ex) - 1, -1, -1) if ex[k] is card), None)
+        if i is None:
+            return False
+        ex.pop(i)
+        return True
+
     def impulse_zone(self) -> list[dict]:
         """The exiled cards it may still play: [{"card", "until": "eot" (this turn) | "next" (until the end of its next turn), "until_turn", "by"}].
         Each card is also in exile_zone() until it is played; when its window closes it just stays there."""
@@ -881,6 +897,11 @@ class VirtualPlayer:
         while self.__dict__.get("delayed_returns"):
             e = self.__dict__["delayed_returns"].pop(0)
             c = e["card"]
+            if e.get("exiled"):                              # (a return parked before this key existed has no card in exile to take)
+                if self.commander is not None and c["name"] == self.commander["name"] and self.cmdr_in_zone:
+                    self.cmdr_in_zone = False                # a flickered commander went to the command zone: it comes back from there
+                elif not self.leave_exile(c):
+                    continue                                 # no longer in exile: it does not come back
             p = Perm(c, sick="Haste" not in printed_keywords(c))
             self.battlefield.append(p)
             said.append(f"{c['name']} returns to the battlefield ({e.get('by') or 'delayed'}).")
@@ -2232,6 +2253,8 @@ class VirtualPlayer:
             src.__dict__["linked"] = []
             said = []
             for owner, card in back:
+                if not owner.leave_exile(card):                    # it has gone elsewhere since (assimilated, or a commander in the command zone)
+                    continue
                 q = Perm(card, sick=True)
                 owner.battlefield.append(q)
                 said.append(f"{card['name']} returns to the battlefield.")
@@ -2555,25 +2578,22 @@ class VirtualPlayer:
                 return [f"{who} has left the battlefield: {name} is not exiled."]
             if p not in o.battlefield:
                 return [f"{name} has already gone: nothing happens."]
-            card, token = p.card, p.token
-            o.move(f"#{p.id}", "exile")
+            card, token, own = p.orig_card or p.card, p.token, p.owner or o
+            o.move(f"#{p.id}", "exile")                          # (into its OWNER's exile)
             self.note_other(o, f"{who} exiles your {name}" + ("" if token else " until it leaves the battlefield") + ".")
             if token:
                 return [f"{name} is exiled (a token: it is gone for good)."]
-            if o.commander is not None and card["name"] == o.commander["name"]:
+            if own.commander is not None and card["name"] == own.commander["name"]:
                 return [f"{name} is exiled; its owner's commander goes to the command zone instead."]
-            o.on_their_cards[:] = [x for x in o.on_their_cards if x != f"{p.name} (exiled)"]
-            o.exile_zone().append(card)                          # face up, in its owner's exile: everyone may see where it is
-            src.held = (*src.held, (o, card))
+            src.held = (*src.held, (own, card))
             return [f"{name} is exiled until {who} leaves the battlefield."]
         if kind == "exile-until":
             p, o = a["perm"], a["owner"]
             name = o.shown(p)
-            card = p.card
-            token = p.token
+            card, token, own = p.orig_card or p.card, p.token, p.owner or o
             o.move(f"#{p.id}", "exile")
             if src is not None and not token:
-                src.__dict__.setdefault("linked", []).append((o, card))
+                src.__dict__.setdefault("linked", []).append((own, card))
             self.note_other(o, f"{who} exiles your {name}.")
             return [f"{name} is exiled."]
         if "player" in a and kind == "player-draw":        # "Target player draws two cards, then discards two cards"
@@ -2622,10 +2642,10 @@ class VirtualPlayer:
             self.note_other(owner, f"{who} destroys your {name}.")
             return [f"{name} is destroyed."]
         if kind == "flicker-end":                          # out now; back under its owner's control at the beginning of the next end step
-            token = p.token
+            card, token, own = p.orig_card or p.card, p.token, p.owner or owner
             owner.move(f"#{p.id}", "exile")
-            if not token:
-                owner.__dict__.setdefault("delayed_returns", []).append({"card": p.card, "by": who})
+            if not token:                                       # back "under its owner's control", from its owner's exile
+                own.__dict__.setdefault("delayed_returns", []).append({"card": card, "by": who, "exiled": True})
             return [f"{name} is exiled" + (" (a token: it's gone for good)." if token else "; it returns at the beginning of the next end step.")]
         if kind == "exile":
             owner.move(f"#{p.id}", "exile")
@@ -2639,8 +2659,6 @@ class VirtualPlayer:
                 return [f"{name} is exiled (a token: it is gone for good)."]
             if own.commander is not None and card["name"] == own.commander["name"]:
                 return [f"{name} is exiled; its owner's commander goes to the command zone instead."]
-            own.on_their_cards[:] = [x for x in own.on_their_cards if x != f"{card['name']} (exiled)"]
-            own.exile_zone().append(card)                  # face up, in its owner's exile: everyone may see where it is
             if src is not None and src in self.battlefield:
                 src.exiled_with = (*src.exiled_with, (own, card))
                 kind_ = "a creature card" if "Creature" in (card.get("types") or []) else "not a creature card, so it can never be assimilated"
@@ -4912,29 +4930,32 @@ def _manual(cls):
             if x.token:
                 continue
             own, xc = (x.owner or self), (x.orig_card or x.card)   # (an assimilated creature: its owner's zones, and the card as printed)
+            dest = to if x is p else "graveyard"                   # only what was moved goes there: an Aura that was on it goes to the graveyard
             if own is not self and not probing():
                 if own.commander is not None and xc["name"] == own.commander["name"]:
                     own.cmdr_in_zone = True                # a stolen commander that leaves: back to its OWNER's command zone
                     self.note_other(own, f"{xc['name']} (your commander) left the battlefield: it is in your command zone.")
                     continue
-                {"hand": own.hand, "exile": own.exile_zone()}.get(to, own.graveyard).append(xc) if not (to == "library" and x is p) else \
-                    (own.library.insert(0, xc) if where == "bottom" else own.library.append(xc))
-                if to == "library" and where == "shuffle":
-                    own.rng.shuffle(own.library)
-                self.note_other(own, f"{xc['name']} (your card) left the battlefield: it is in your {to}.")
+                if dest == "library":
+                    own.library.insert(0, xc) if where == "bottom" else own.library.append(xc)
+                    if where == "shuffle":
+                        own.rng.shuffle(own.library)
+                else:
+                    {"hand": own.hand, "exile": own.exile_zone()}.get(dest, own.graveyard).append(xc)
+                self.note_other(own, f"{xc['name']} (your card) left the battlefield: it is in your {dest}.")
                 continue
             if self.commander is not None and x.card["name"] == self.commander["name"]:
                 self.cmdr_in_zone = True
-            elif to == "hand" and x is p:
+            elif dest == "hand":
                 self.hand.append(xc)
-            elif to == "library" and x is p:
+            elif dest == "library":
                 if where == "bottom":
                     self.library.insert(0, xc)
                 else:
                     self.library.append(xc)
                 tucked = True
-            elif to == "exile":
-                self.on_their_cards.append(f"{x.name} (exiled)")
+            elif dest == "exile":
+                self.exile_zone().append(xc)                   # face up, in its owner's exile: the one place an exiled card is
             else:
                 self.graveyard.append(xc)
         if to == "library" and where == "shuffle" and tucked:
@@ -5085,13 +5106,11 @@ def _manual(cls):
             if to == "battlefield":
                 raise IllegalAction(f"{self.shown(p)} is already on the battlefield")
             nm = self.shown(p)
-            card = p.card
+            owner_ = p.owner or self
             where = {"library-top": ("library", "top"), "library-bottom": ("library", "bottom")}.get(to, (to, None))
             self.move(f"#{p.id}", where[0], where[1])
-            if to == "exile" and not p.token:
-                self.on_their_cards[:] = [x for x in self.on_their_cards if x != f"{p.name} (exiled)"]
-                self.exile_zone().append(card)             # exiled by hand: it sits in my exile, face up, where everyone can see it
-            return [f"Manual: I move {nm} from the battlefield to {mine(to)}."]
+            there = mine(to) if owner_ is self or p.token else f"{owner_.name}'s {mine(to)[3:]}"      # another seat's card goes to its owner
+            return [f"Manual: I move {nm} from the battlefield to {there}."]
         src, _, cname = ref.partition(":")
         if src == "library-top":
             if not self.library:
@@ -5194,14 +5213,15 @@ def _manual(cls):
                 continue
             self.battlefield.remove(a)
             if not a.token:
-                self.graveyard.append(a.card)
+                (a.owner or self).graveyard.append(a.orig_card or a.card)
         self.battlefield.remove(p)
         self.release_exiled(p)                             # (it left the battlefield: what it held in exile is back before it returns)
         if p.token:
             return [f"{p.name} is exiled. It's a token, so it doesn't come back."]
-        q = Perm(p.card, sick=True)
+        q = Perm(p.orig_card or p.card, sick=True)
+        q.owner = p.owner                                  # still its owner's card: it goes to that seat's zones when it leaves
         if q.is_("Planeswalker"):
-            q.counters = int(p.card.get("loyalty") or 0)
+            q.counters = int(q.card.get("loyalty") or 0)
         self.battlefield.append(q)
         said = [f"I exile {p.name} and return it."]
         said += self.creature_entered(q)                   # a new object that just entered: its seat's "… you control enters" triggers fire again
@@ -5434,7 +5454,7 @@ def _manual(cls):
         cards.remove(c)
         said = []
         if ab["how"].startswith("Exile"):
-            self.on_their_cards.append(f"{c['name']} (exiled)")
+            self.exile_zone().append(c)
             said.append(f"{c['name']}: I pay {ab['cost']} and exile it from my graveyard.")
         elif ab["how"].startswith("Put"):
             self.library.insert(0, c)

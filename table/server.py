@@ -395,6 +395,8 @@ def aim_candidates(seat_name: str, slot: dict) -> list[dict]:
             if not is_out(n) and (n not in team or slot.get("side") != "opp"):
                 out.append({"player": n, "label": n + (" (you)" if n == seat_name else "")})
         out.sort(key=lambda o: o.get("player") in team if "player" in o else False)     # the opponents first, as before
+    if slot.get("hostile"):                            # damage, destroy, exile…: every opponent's (permanents, players) before the caster's own side
+        out.sort(key=lambda o: 0 if (o.get("at") or o.get("player")) not in team else 2 if (o.get("at") or o.get("player")) == seat_name else 1)
     return out
 
 
@@ -7992,8 +7994,9 @@ class H(BaseHTTPRequestHandler):
                             if isinstance(legacy, list):
                                 aim = resolve_aim(VP.name, slots_, legacy, bool(b.get("_pilot")))
                                 legacy = None
-                            elif slots_ and b.get("_pilot") and any(not s_.get("optional") for s_ in slots_):
-                                aim = resolve_aim(VP.name, slots_, [], True)      # refuses, naming what it could aim at
+                            elif any(not s_.get("optional") and (b.get("_pilot") or (s_.get("hostile") and legacy is None)) for s_ in slots_):
+                                # refuses, naming what it could aim at, before anything is paid (a hostile spell is never aimed for anyone)
+                                aim = resolve_aim(VP.name, slots_, [], True)
                     hc_ = VPS[VP.name].commander if b.get("commander") else hc
                     holders_ = counter_holders(VP.name, hc_) if (b.get("_pilot") and hc_ is not None and not HELD.get("seat")) else []
                     said = VP.manual_cast(b["name"], on=b.get("on"), role_on=b.get("role_on"), modes=b.get("modes"),

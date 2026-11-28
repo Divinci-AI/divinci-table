@@ -524,6 +524,8 @@ function payControl(c) {
   return head + `<div class="paypiles">${piles}${tappedRows}${hint}</div>`;
 }
 async function castWith(body) {
+  const un = body && body.targets && body.targets.unchosen;      // a hostile spell with no target: nothing is spent, X and the pool stay as they are
+  if (un) { $("err").textContent = `Choose a target first (${un.label}): ${body.name} wasn't cast.`; return null; }
   if (body && body.kicked === undefined) {
     const kc = [...document.querySelectorAll("[data-kickfor]")].find(el => el.dataset.kickfor === body.name && el.offsetParent !== null);
     if (kc && kc.checked) {
@@ -541,7 +543,7 @@ async function castWith(body) {
   await spendPool();
   const pw = (!payFor || payFor === body.name) ? [...payPick].filter(id => (S.permanents || []).some(p => p.id === id && !p.tapped)).map(id => "#" + id) : [];   // the sources you chose to pay, if any (for this card)
   const r = await act("cast", pw.length ? { ...body, pay_with: pw } : body);
-  if (r) { payPick.clear(); payMode = "auto"; payFor = ""; paySig = ""; handSig0 = ""; fanSig = ""; }
+  if (r) { for (const k in slotPicks) delete slotPicks[k]; payPick.clear(); payMode = "auto"; payFor = ""; paySig = ""; handSig0 = ""; fanSig = ""; }
   return r;
 }
 // ── which sources pay: pick them before casting (unticked = the table picks), and swap one the table tapped for another in the same step ──
@@ -980,14 +982,19 @@ const optTarget = v => { if (!v) return {}; const [a, r, c] = v.split("|"); retu
 function slotsHtml(slots, key) {
   if (!slots || !slots.length) return "";
   peekKnow();
+  const memo = (sl, i) => `${key}|${i}|${sl.card || sl.label}`;
   return `<div class="slots">` + slots.map((sl, i) => `<label>${esc(sl.label || "target")}${sl.optional ? " (optional)" : ""}
-    <span class="peeksel"><select data-slot="${esc(key)}" data-sloti="${i}" data-peeksel>${sl.optional ? '<option value="">(none)</option>' : ""}${(sl.options || []).map(o => `<option value="${esc(optValue(o))}" data-peek="${esc(optCardName(o, null))}">${esc(o.label)}${wardTag(wardOpt(optValue(o)))}</option>`).join("")}</select>${(sl.options || []).some(o => optCardName(o, null)) && window.CardArt && CardArt.selBtn ? CardArt.selBtn() : ""}</span></label>${wardMissing(sl)}`).join("") + `</div>`;
+    <span class="peeksel"><select data-slot="${esc(key)}" data-sloti="${i}" data-memo="${esc(memo(sl, i))}" data-peeksel>${sl.optional ? '<option value="">(none)</option>' : sl.hostile ? '<option value="">(choose a target)</option>' : ""}${(sl.options || []).map(o => `<option value="${esc(optValue(o))}" ${slotPicks[memo(sl, i)] === optValue(o) ? "selected" : ""} data-peek="${esc(optCardName(o, null))}">${esc(o.label)}${wardTag(wardOpt(optValue(o)))}</option>`).join("")}</select>${(sl.options || []).some(o => optCardName(o, null)) && window.CardArt && CardArt.selBtn ? CardArt.selBtn() : ""}</span></label>${wardMissing(sl)}`).join("") + `</div>`;
 }
 function slotsReady(slots) { return (slots || []).every(sl => sl.optional || (sl.options || []).length); }
+const slotPicks = {};                                 // what was chosen in each target list, kept when the page redraws it
+document.addEventListener("change", e => { const el = e.target; if (el && el.dataset && el.dataset.memo !== undefined) slotPicks[el.dataset.memo] = el.value; });
 function readTargets(key, slots) {
   if (!slots || !slots.length) return undefined;
-  return slots.map((sl, i) => { const el = document.querySelector(`[data-slot="${key}"][data-sloti="${i}"]`), v = el ? el.value : "";
+  const out = slots.map((sl, i) => { const el = document.querySelector(`[data-slot="${key}"][data-sloti="${i}"]`), v = el ? el.value : "";
     return optTarget(v); });
+  out.unchosen = slots.find((sl, i) => sl.hostile && !sl.optional && !out[i].ref && !out[i].player);
+  return out;
 }
 // ── the playmat ──
 let B3 = null, matSig = "", matSel = null;
