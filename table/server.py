@@ -3848,6 +3848,30 @@ def is_bot(name) -> bool:
     return name in VPS and name not in PILOTS
 
 
+def agent_seat(name) -> bool:
+    """Nobody to ask about a BACK: a seat the autopilot, a model or the table plays. Not a person's, not one the autopilot is only standing
+    in at for its person, and not one nobody has played or declared yet."""
+    p = played_by(name)
+    return p.get("kind") in FIRSTPICK_AUTO_KINDS and not p.get("stand_in")
+
+
+LAST_BACK: dict = {}                                    # the last BACK: {"to": the point's event id, "ev": its own line in the log}
+
+
+def redone_since_back(marks: list) -> int | None:
+    """With at most one person at the table: where the last BACK landed in `marks`, if that person has done nothing since. What has happened since
+    is then the table or an agent doing it all again (damage resolving, an agent replaying), and another BACK means further back, not the same
+    point once more. None: they have acted (a pass counts), or a second person is playing."""
+    people = [n for n in persons() if not agent_seat(n)]
+    if not LAST_BACK or len(people) > 1:
+        return None
+    with EV_LOCK:
+        acted = any(e["id"] > LAST_BACK["ev"] and not e.get("auto") and (      # (auto: a line or a pass the table made for them)
+            (e["type"] in ("pass", "declare") and e.get("by") in people)
+            or (e["type"] == "say" and e.get("speaker") in people and e.get("action") not in ("say", "chat"))) for e in EVENTS)
+    return None if acted else next((k for k, m in enumerate(marks) if m["ev"] == LAST_BACK["to"]), None)
+
+
 def _rewind_state() -> dict:
     import player as _pl
     return {"VPS": VPS, "LIFE": LIFE, "PHASE": dict(PHASE), "COMBAT": COMBAT, "ATTACKED": ATTACKED, "DAMAGED": DAMAGED, "TEAM_TURN": TEAM_TURN,
@@ -3934,6 +3958,9 @@ def rewind_target(force_fixes: bool = False) -> tuple[dict | None, str | None]:
         i = max((k for k, m in enumerate(marks) if m["ev"] <= start), default=-1)
     else:
         i = len(marks) - 2                             # nothing since the last saved point: one step further back
+    landed = redone_since_back(marks)
+    if landed is not None:
+        i = min(i, landed - 1)
     # A pilot's untap with auto-begin on: restoring it would begin the turn again at once (the same draw), so it is no place to stop:
     # the point before it (the previous player's last step) is where the turn can really be taken back to.
     while i >= 0 and marks[i]["step"] == 0 and marks[i]["player"] in PILOTS and args.pilot_auto_begin == "on":
@@ -3994,6 +4021,7 @@ def rewind_to(t: dict, by: str) -> tuple[int, dict]:
     emit("phase", player=PHASE["player"], step=STEPS[PHASE["step"]], index=PHASE["step"], by=by, back=True, rewound=True)
     ev_ = emit("say", speaker="Table", text=f"Back to {PHASE['player']}, {STEPS[PHASE['step']]} (undoing: {what}).", action="back", auto=True, speech="")
     VOID.append((t["ev"], ev_["id"]))
+    LAST_BACK.update(to=t["ev"], ev=ev_["id"])
     for n in VPS:
         emit("attention", kind="rewound", addressee=n, text=f"The table went back to {PHASE['player']}, {STEPS[PHASE['step']]}: read your state again.")
     try:
@@ -4845,7 +4873,7 @@ def table_reset_for_new_game():
     CEREMONY["on"] = False
     held_clear()                                           # a spell waiting on responses (its id keeps counting)
     WAIT_SINCE.clear(); WAIT_SAID.clear(); REFUSED_SEEN.clear()
-    REWIND.clear(); BACK_REQ.clear(); ACT_STARTS.clear()   # BACK must never reach into the last game
+    REWIND.clear(); BACK_REQ.clear(); ACT_STARTS.clear(); LAST_BACK.clear()   # BACK must never reach into the last game
     SPECTATE.clear()                                       # /watch: the last game's boards are not this game's "one turn behind"
     TODOS.clear(); PLACED.clear(); MANUAL_SAID.clear(); NOTED.clear()      # by-hand notes and what the table was asked to move
     PUBLIC_BOARD.clear(); HAND_N.clear()
@@ -7616,8 +7644,8 @@ class H(BaseHTTPRequestHandler):
                 snapshot()
                 return self._send(200, phase_public())
             if self.path in ("/api/phase/back", "/api/phase/back/confirm") and PHASE.get("player") in PILOTS:
-                # a person's turn on a virtual deck: BACK is a real rewind. The laptop (or the host token) alone; a seated person asks and
-                # another person at the table says yes (POST /api/phase/back/confirm with their own key).
+                # a person's turn on a virtual deck: BACK is a real rewind. The laptop (or the host token) alone, and a person whose opponents are
+                # all agents (agent_seat); otherwise a seated player asks and another says yes (POST /api/phase/back/confirm with their own key).
                 b = self._json()
                 key_ = self._seat_key(b)
                 who_ = next((n for n in persons() if seat_key_ok(n, key_)), None) or (
@@ -7637,7 +7665,8 @@ class H(BaseHTTPRequestHandler):
                         code, out = rewind_to(t_, f"{req_['by']}, confirmed by {who_ or 'the host'}")
                         return self._send(code, out)
                     others_ = [n for n in persons() if n != who_ and not is_out(n)]
-                    if host_ or (who_ and not others_):
+                    alone_ = who_ and (not others_ or (not agent_seat(who_) and all(agent_seat(n) for n in others_)))   # no other person to protect
+                    if host_ or alone_:
                         code, out = rewind_to(t_, str(b.get("by") or who_ or "host")[:30])
                         return self._send(code, out)
                     if not who_:
