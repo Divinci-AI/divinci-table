@@ -265,7 +265,12 @@ def table():
         for _ in range(12):
             if (((t.call("GET", "/api/phase")[1].get("combat") or {}).get("attacks") or [{}])[0]).get("stage") == "done":
                 break
-            t.act(M, "next")
+            order = (t.state(M).get("pending_choices") or [None])[0]
+            if order and "amage" in str(order):          # two blockers: the attacker names the damage-assignment order first (C.R. 510.1c)
+                t.call("POST", "/api/brain/choose", {"seat": M, "id": order["id"], "target": {"at": M, "ref": "opt:0"}}, key=t.keys[M])
+            else:
+                t.act(M, "next")
+        check((((t.call("GET", "/api/phase")[1].get("combat") or {}).get("attacks") or [{}])[0]).get("stage") == "done", "(set-up) Michael named the damage order and combat damage was dealt")
         check(t.perm(M, TARG) is not None, "(set-up) the Wrangler survived its two 1/1 blockers")
         t.next_to(M, "end step")
         t.act(M, "next")
