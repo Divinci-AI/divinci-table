@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import random
+import copy
 import re
 import threading
 from collections import Counter
@@ -332,7 +333,10 @@ SHAPES = [
     ("tutor", re.compile(r"^(you may )?search your library for (?:an? |an )?(.+?) cards?, (?:reveal it, )?put it (onto the battlefield(?: tapped)?|into your hand), then shuffle", re.I), "own", (), False),
     ("distribute", re.compile(r"Distribute two \+1/\+1 counters among one or two target creatures", re.I), "any", ("Creature",), False),
     ("fight", re.compile(r"Target creature you control fights up to one target creature an opponent controls", re.I), "own", ("Creature",), False),
-    ("raise", re.compile(r"Return (up to one )?target ([\w,/' -]+?) cards?(?: with mana value (\d+) or less)? from your graveyard to (your hand|the battlefield)", re.I), "own", (), False),
+    # "Return (up to one | up to two | one or two | two) target <kind> card(s) from your graveyard to your hand / the battlefield": group 1 says how many (RAISE_COUNTS)
+    ("raise", re.compile(r"Return (up to (?:one|two|three) |one or two |two |three )?(?:other )?target ([\w,/' -]+?) cards?(?: with mana value (\d+) or less)? from your graveyard to (your hand|the battlefield)", re.I), "own", (), False),
+    # Replicator, Jurati: only the plain wording (an "…, except …" copy says more than the table does, and stays by hand)
+    ("copy-token", re.compile(r"Create a (tapped )?token that's a copy of target (artifact )?token you control\.?$", re.I), "own", (), False),
     ("exile-card", re.compile(r"Exile (up to one )?target card from a graveyard", re.I), "any", (), False),
     ("exile-until", re.compile(r"Exile up to one target (nontoken )?artifact or creature", re.I), "any", ("Artifact", "Creature"), False),
     # Worf, Intelligence Contractor / Grilka / The Wrath of Khan: "gain control of (up to one) target creature (that player / an opponent controls) (with mana value N or
@@ -346,6 +350,15 @@ SHAPES = [
     ("exile-hand", re.compile(r"^(you may )?exile a card from your hand\.?(?: \|\|then\|\| .*)?$", re.I), "own", (), False),
     ("sacrifice", re.compile(r"^(you may )?sacrifice (?:an? |another )(nontoken )?([\w ]+?)(?: of their choice)?\.?(?: \|\|then\|\| .*)?$", re.I), "own", (), False),
 ]
+
+
+# how many cards "Return … target … cards" may and must name: (at least, at most)
+RAISE_COUNTS = {"": (1, 1), "up to one": (0, 1), "up to two": (0, 2), "up to three": (0, 3), "one or two": (1, 2), "two": (2, 2), "three": (3, 3)}
+ANY_PERMANENT = ["Artifact", "Creature", "Enchantment", "Land", "Planeswalker", "Battle"]
+
+
+def raise_counts(m) -> tuple[int, int]:
+    return RAISE_COUNTS[(m.group(1) or "").strip().lower()]
 
 
 COLOUR_WORDS = {"white": "W", "blue": "U", "black": "B", "red": "R", "green": "G"}
@@ -612,8 +625,16 @@ def card_slots(card: dict, mode_text: str | None = None) -> list[dict]:
                 {"side": "opp", "kinds": ["Creature"], "optional": True, "label": "and what it fights"}]
     if kind == "raise":
         dest = m.group(4).lower()
-        return [{"zone": "graveyard", "side": "own", "phrase": m.group(2), "mv": int(m.group(3)) if m.group(3) else None, "optional": bool(m.group(1)) or not is_spell_,
-                 "label": ("to your hand" if dest == "your hand" else "back onto the battlefield") + f": a {m.group(2)} card from your graveyard"}]
+        low_, high = raise_counts(m)
+        words = ("to your hand" if dest == "your hand" else "back onto the battlefield") + f": a {m.group(2)} card from your graveyard"
+        # one slot per card it may name; "many": a skipped one ends the naming; "best": candidates are listed dearest first
+        return [{"zone": "graveyard", "side": "own", "phrase": m.group(2), "mv": int(m.group(3)) if m.group(3) else None, "best": True,
+                 "optional": i >= low_ or (high == 1 and (bool(m.group(1)) or not is_spell_)), **({"many": True} if high > 1 else {}),
+                 "label": words if i == 0 else f"and another ({words})"} for i in range(high)]
+    if kind == "copy-token":
+        art = bool(m.group(2))
+        return [{"side": "own", "kinds": ["Artifact"] if art else list(ANY_PERMANENT), "token_only": True, "optional": False,
+                 "label": f"the {'artifact ' if art else ''}token to copy"}]
     if kind == "exile-card":
         return [{"zone": "graveyard", "side": "any", "phrase": "", "optional": bool(m.group(1)) or not is_spell_, "label": "exile a card from a graveyard"}]
     if kind == "gy-to-library":
@@ -2384,6 +2405,12 @@ class VirtualPlayer:
                 if shape[0] == "discard" and num(shape[1].group(2)) > 1:
                     return [x for _ in range(num(shape[1].group(2))) for x in self.ask_choice(src, "discard a card")]
                 return self.ask_choice(src, t)
+            if shape[0] == "copy-token":                    # an engine seat: its biggest creature token, else its first token
+                pool = self.copiable_tokens(bool(shape[1].group(2)))
+                if not pool:
+                    return None
+                best = max(pool, key=lambda k: self.stats(k)[0] if k.is_("Creature") else -1)
+                return self._aimed(src, shape, t, {"perm": best, "owner": self})
             friendly = shape[0] == "counter" or (shape[0] == "pump" and not shape[1].group("bp").startswith("-")) or shape[0] in ("grant", "unblockable")
             if friendly and src is not None and self.creatures():
                 pool = [c for c in self.creatures() if c is not src] if "another target" in t else self.creatures()
@@ -2404,7 +2431,77 @@ class VirtualPlayer:
                     return None
                 return self._aimed(src, shape, t, {"player": opps[0].name})
             return None
+        if shape[0] == "raise" and "card" in aim[0]:
+            picks = []
+            while aim and "card" in aim[0] and len(picks) < raise_counts(shape[1])[1]:
+                picks.append(aim.pop(0))
+            return self._raise(src, shape[1], picks)
         return self._aimed(src, shape, t, aim.pop(0))
+
+    def _raise(self, src, m, picks: list) -> list[str]:
+        """The cards named for "Return … target … card(s) from your graveyard to …": they leave together (one "cards leave your graveyard"), and each
+        then enters. One that has gone since it was named is skipped, and the rest still come back."""
+        who = self._subject(src)
+        said, moved, o = [], [], self
+        for a in picks:
+            c, o = a["card"], a["owner"]
+            i = next((k for k, x in enumerate(o.graveyard) if x is c), None)
+            if a.get("gone") or i is None:
+                said.append(f"{who}: {a.get('gone') or c['name'] + ' has left the graveyard'}, so nothing happens to that target.")
+                continue
+            o.graveyard.pop(i)
+            moved.append(c)
+        if not moved:
+            return said
+        left_ = o.left_graveyard()
+        if m.group(4).lower() == "your hand":
+            o.hand.extend(moved)
+            return said + [f"{c['name']} returns to my hand." for c in moved] + left_
+        perms = [Perm(c, sick="Haste" not in printed_keywords(c)) for c in moved]
+        o.battlefield.extend(perms)
+        said += [f"{c['name']} returns to the battlefield." for c in moved] + left_
+        for q in perms:
+            lands_ = o.land_entered(q) if q.is_("Land") else []        # a land back from the graveyard enters like any land (R10)
+            said += o.creature_entered(q) + lands_ + o.enter_effects(q, lambda card, cands: max(cands, key=lambda k: o.stats(k)[0])) + o.saga_entered(q)
+        return said
+
+    def copiable_tokens(self, artifact_only: bool = False) -> list:
+        return [q for q in self.battlefield if q.token and (not artifact_only or (not q.face_down and q.is_("Artifact")))]
+
+    def copy_token(self, p: Perm, tapped: bool = False) -> list[str]:
+        """A new token that's a copy of token p: its copiable values (what its card says: name, types, printed power and toughness, keywords,
+        text), never its counters, damage, attachments or "until end of turn" changes. It enters like any permanent, its triggers once each."""
+        if p.face_down:                                    # a face-down permanent's copiable values: a nameless 2/2 creature, nothing else
+            card = {"name": "Face-down token", "types": ["Creature"], "subtypes": [], "power": "2", "toughness": "2", "text": "", "keywords": []}
+        else:
+            card = copy.deepcopy(p.card)
+        if p.role:                                         # a Role is an Aura: its controller says what the new one goes on
+            if not self.creatures():
+                return [f"No creature for a copy of the {p.role} Role: none is made."]
+            if self.__dict__.get("asks") and not probing():
+                return self.ask_choice(p, f"The copy of the {p.role} Role goes on a creature you control", kind="role", role=p.role)
+            pool = [q for q in self.creatures() if q.id != p.attached_to] or self.creatures()
+            return self.add_role(max(pool, key=lambda k: self.stats(k)[0]), p.role)
+        subs = card.get("subtypes") or []
+        body = "Creature" in (card.get("types") or []) or "Spacecraft" in subs
+        q = Perm(card, token=True, tapped=tapped, sick=body and "Haste" not in printed_keywords(card))
+        if q.is_("Planeswalker"):
+            q.counters = int(card.get("loyalty") or 0)
+        self.battlefield.append(q)
+        said = [f"I create a{' tapped' if tapped else ''} token copy of {self.shown(p)}."]
+        if q.is_("Creature") or "Spacecraft" in subs:
+            said += self.creature_entered(q)
+        if q.is_("Land"):
+            said += self.land_entered(q)
+        aimed_, self.__dict__["etb_aim"] = self.__dict__.get("etb_aim") or [], []     # (the new token's own triggers aim afresh)
+        try:
+            said += self.enter_effects(q, lambda card_, cands: max(cands, key=lambda k: self.stats(k)[0]))
+        finally:
+            self.__dict__["etb_aim"] = aimed_
+        said += self.saga_entered(q)
+        if q.is_("Enchantment"):
+            said += self.on_enchantment_enters(q)
+        return said
 
     # ── temporary control change (retro 2026-11-20: Sam played Worf, Intelligence Contractor three times and the judge did it by hand) ──
     def opponent_seats(self) -> list:
@@ -2564,6 +2661,13 @@ class VirtualPlayer:
                 return ["(look)"]
             self.out(kind="peek-hand", target=a["player"], mode=peek_mode(text), source=who)
             return []                                      # (the table says who looked, and at whose hand: server.reveal_hand)
+        if kind == "copy-token":
+            p, o = a.get("perm"), a.get("owner")
+            if probing():
+                return ["(copy)"]
+            if p is None or o is not self or p not in self.battlefield or not p.token or (m.group(2) and not (p.is_("Artifact") and not p.face_down)):
+                return [f"{who}: that isn't a{'n artifact' if m.group(2) else ''} token I control now: nothing is copied."]
+            return self.copy_token(p, tapped=bool(m.group(1)))
         if kind == "counterspell":
             o = a.get("owner")
             if "spell" not in a or o is None or o.__dict__.get("held_spell") is None or o.__dict__["held_spell"]["card"] is not a["spell"]:
@@ -6031,6 +6135,16 @@ def _manual(cls):
                 for x_ in left:
                     self.todo.append(f"{src.name}: {x_}")
                 return [f"{src.name}: {x_}" for x_ in done] + [f"{src.name}: by hand: {x_}" for x_ in left]
+        copying = effect_shape(eff)
+        copying = copying if copying is not None and copying[0] == "copy-token" else None
+        if copying:                                        # "…a copy of target token you control": checked before anything is paid
+            pool = self.copiable_tokens(bool(copying[1].group(2)))
+            words = f"{'an artifact' if copying[1].group(2) else 'a'} token you control"
+            if not pool:
+                raise IllegalAction(f"{src.name} needs {words} to copy: you have none. Nothing was paid")
+            if target is not None and target not in pool:
+                raise IllegalAction(f"{(target_owner or self).shown(target)} isn't {words}. Nothing was paid (you can copy: "
+                                    + ", ".join(f"#{q.id} {self.shown(q)}" for q in pool) + ")")
         if run is None:
             raise IllegalAction(f"the table can't run this ability yet ({eff[:80]}): nothing was paid. "
                                 f"Use `say` to tell the table what you do, or ask the host")
@@ -6038,7 +6152,12 @@ def _manual(cls):
             src.tapped = True                              # so the payment below cannot use the source as a mana source
         for p_ in tapped_for:
             p_.tapped = True                               # (so the payment below can't also use them as mana sources)
+        keep = target if copying and target is not None and not target.tapped else None
+        if keep is not None:
+            keep.tapped = True                             # (the token being copied isn't spent to pay: a Treasure would be gone before it is copied)
         pay = self.plan_payment(mana, extra, spend=spend_on("ability", {} if src.face_down else src)) if mana else []
+        if keep is not None:
+            keep.tapped = False
         if pay is None:
             if tap:
                 src.tapped = False

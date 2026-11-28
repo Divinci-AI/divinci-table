@@ -322,12 +322,23 @@ def ranked_options(sl: dict, text: str, it: dict | None = None) -> list:
     return sorted(theirs, key=_strength, reverse=True)
 
 
+def recall_mode(card: dict):
+    """A modal spell with a mode that returns cards from my graveyard (Stray from History): {"modes": [n], "targets": [...]} for it when there is
+    something to bring back, else None (the bot casts no other modal spell)."""
+    for i, slots in enumerate(card.get("mode_slots") or []):
+        if slots and all(sl.get("zone") == "graveyard" and sl.get("best") for sl in slots):
+            aim = aimed_at({"slots": slots})
+            if aim and any(aim):
+                return {"modes": [i + 1], "targets": aim}
+    return None
+
+
 def aimed_at(card: dict):
     """What to aim this spell at, from the options the table lists (ranked_options: friendly on mine, harm on theirs, sacrifice my least
     valuable). Never the same thing twice. [] when it aims at nothing; None when a required target has no legal option."""
     out, used = [], []
     for sl in card.get("slots") or []:
-        if sl.get("optional") and sl.get("side") == "own" and out:
+        if sl.get("optional") and sl.get("side") == "own" and out and not sl.get("many"):
             out.append({})                    # a second biter is a choice; the first will do
             continue
         pool = [o for o in ranked_options(sl, card.get("text") or "")
@@ -579,6 +590,12 @@ def play_turn():
             continue
         if aim:
             body["targets"] = aim
+        if cands[0].get("mode_slots"):
+            how = recall_mode(cands[0])
+            if how is None:
+                refused.add(key_)
+                continue
+            body.update(how)
         c, _ = do("cast", body)
         if c != 200:
             refused.add(key_)                 # one refusal no longer stops the rest of the hand

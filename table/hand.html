@@ -600,7 +600,7 @@ function showFanErr() { const e = $("err") ? $("err").textContent : ""; if (e &&
 // ── activated abilities (what the Cards page offered): the same list, in the same order, as the engine's ability_list ──
 const ACT_LINE = /^((?:(?:\{[^}]+\})+|Sacrifice [^:,]+)(?:, ?(?:(?:\{[^}]+\})+|Sacrifice [^:,]+))*): (.+)$/;
 function abilityList(p) {
-  if (Array.isArray(p.abilities)) return p.face_down ? [] : p.abilities.map(a => ({ cost: a.cost, eff: a.effect, modes: a.modes || [], can: a.can, why: a.why_not, picks: a.pick_options, byHand: a.by_hand_ok }));   // the engine's own list (same order, same numbers)
+  if (Array.isArray(p.abilities)) return p.face_down ? [] : p.abilities.map(a => ({ cost: a.cost, eff: a.effect, modes: a.modes || [], can: a.can, why: a.why_not, picks: a.pick_options, byHand: a.by_hand_ok, targets: a.target_options }));   // the engine's own list (same order, same numbers)
   const lines = (p.face_down ? "" : (p.text || "")).split("\n"), out = [];
   lines.forEach((line, i) => {
     const m = ACT_LINE.exec(line.trim());
@@ -695,7 +695,9 @@ function etbButtons(p) {
 function abilityButtons(p) {
   const abs = abilityList(p); if (!abs.length) return "";
   return `<div class="sub" style="margin-top:6px">Abilities</div>` + abs.map((a, i) => {
-    const tsel = /\btarget\b/i.test(a.eff) ? `<select data-atgt="${p.id}-${i}" style="max-width:240px;margin-top:3px"><option value="">(no target)</option>${targetOptions()}</select>` : "";
+    // (the table's own list when it sends one: Replicator may name only your tokens)
+    const tsel = a.targets ? (a.targets.length ? `<select data-atgt="${p.id}-${i}" style="max-width:240px;margin-top:3px" aria-label="the token to copy">${a.targets.map(o => `<option value="${esc(o.at)}|${esc(o.ref)}">${esc(o.label)} (${esc(o.ref)})</option>`).join("")}</select>` : "")
+      : /\btarget\b/i.test(a.eff) ? `<select data-atgt="${p.id}-${i}" style="max-width:240px;margin-top:3px"><option value="">(no target)</option>${targetOptions()}</select>` : "";
     const sm = /Sacrifice (another|an?|one) ([A-Za-z' -]+)/i.exec(a.cost), sacs = sm ? (S.permanents || []).filter(q => (sm[1].toLowerCase() !== "another" || q.id !== p.id) && sm[2].toLowerCase().split(" or ").some(w => new RegExp("\\b" + w.trim() + "\\b", "i").test(q.type || "") || new RegExp("\\b" + w.trim() + "\\b", "i").test(q.name || ""))) : [];
     const ssel = sm ? `<select data-asac="${p.id}-${i}" style="max-width:240px;margin-top:3px">${sacs.map(q => `<option value="#${q.id}">sacrifice ${esc(q.name)}</option>`).join("")}</select>` : "";
     // (2026-11-13) "search your library for a basic land card": which one, from the basics the table says are in this seat's library
@@ -1771,7 +1773,7 @@ function drawChoices() {
     ${isOpt(c) ? (c.slot.options || []).map(o => { const nm = optCardName(o, c);       // a card this option names: hover, focus or hold shows the whole card; 👁 opens it large
         return `<div class="peekrow"><button data-choose="${c.id}" data-cv="${esc(optValue(o))}" ${nm ? `data-peek="${esc(nm)}"` : `data-peekguess="1"`} style="display:block;width:100%;text-align:left;margin-top:6px;white-space:normal">${esc(o.label)}</button>${nm && window.CardArt ? CardArt.viewBtn(nm) : ""}</div>`; }).join("")
       : `<span class="peeksel"><select data-chooseopt="${c.id}" data-peeksel style="max-width:320px">${(c.slot.options || []).map(o => `<option value="${esc(optValue(o))}" data-peek="${esc(optCardName(o, c))}">${esc(o.label)}${wardTag(wardOpt(optValue(o)))}</option>`).join("")}</select>${(c.slot.options || []).some(o => optCardName(o, c)) && window.CardArt ? CardArt.selBtn() : ""}</span>${wardMissing(c.slot)}
-    <button class="gold" data-choose="${c.id}">Choose</button>`}${c.slot.optional ? `<button data-choosenone="${c.id}">${isOpt(c) ? "None of these" : /\bmay\b/i.test(String(c.text)) ? "No, skip it" : "No target"}</button>` : ""}</div>`).join("")}</div>` : "";
+    <button class="gold" data-choose="${c.id}">Choose</button>`}${c.slot.optional ? `<button data-choosenone="${c.id}">${isOpt(c) ? "None of these" : c.slot.many ? ((c.picked || []).length ? "That's all" : "Return nothing") : /\bmay\b/i.test(String(c.text)) ? "No, skip it" : "No target"}</button>` : ""}</div>`).join("")}</div>` : "";
   peekKnow(); peekGuess(box);
 }
 // The surveil / scry the table is waiting on: choose what goes away (graveyard, or the bottom for a scry); the rest go back on top IN THE ORDER YOU

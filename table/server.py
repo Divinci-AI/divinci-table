@@ -449,7 +449,12 @@ def zone_candidates(seat_name: str, slot: dict) -> list[dict]:
         o = VPS[n]
         zone = {"graveyard": o.graveyard, "hand": o.hand, "library": o.library}[slot["zone"]]
         seen = set()
+        if slot.get("best"):                           # returned to hand or battlefield: the dearest first (a bot takes the first listed)
+            zone = sorted(zone, key=lambda c_: -float(c_.get("manaValue") or 0))
+        taken = [list(t_) for t_ in slot.get("taken_cards") or []]
         for c in zone:
+            if taken.count([n, c["name"]]) >= sum(1 for c_ in zone if c_["name"] == c["name"]):
+                continue                               # every copy of it is already named
             if c["name"] not in seen and _pl.card_fits(c, slot.get("phrase") or "", slot.get("mv")):
                 seen.add(c["name"])
                 where = "" if slot["zone"] in ("hand", "library") else (" (your graveyard)" if n == seat_name else f" ({n}'s graveyard)")
@@ -500,11 +505,18 @@ def first_legal_aim(seat_name: str, slots: list) -> list | None:
     the list retried a refused cast 1,400 times)."""
     out, used = [], set()
     for sl in slots:
-        if sl.get("optional"):
+        if sl.get("optional") and not sl.get("many"):
             out.append({})
             continue
-        pick = next((o for o in aim_candidates(seat_name, sl) if (o.get("at"), o.get("ref"), o.get("player"), o.get("card")) not in used), None)
+        if sl.get("best"):                             # graveyard cards: a second copy of a card is another card
+            sl = {**sl, "taken_cards": [[a_["at"], a_["card"]] for a_ in out if a_.get("card")]}
+            pick = next(iter(aim_candidates(seat_name, sl)), None)
+        else:
+            pick = next((o for o in aim_candidates(seat_name, sl) if (o.get("at"), o.get("ref"), o.get("player"), o.get("card")) not in used), None)
         if pick is None:
+            if sl.get("optional"):                     # "up to two" cards, and only one (or none) to name
+                out.append({})
+                continue
             return None
         used.add((pick.get("at"), pick.get("ref"), pick.get("player"), pick.get("card")))
         out.append({k: v for k, v in pick.items() if k != "label"})
@@ -547,7 +559,11 @@ def resolve_aim(seat_name: str, slots: list, wanted: list, pilot: bool):
                 aim.append({"spell": o_.__dict__["held_spell"]["card"], "owner": o_})
                 continue
             zone_ = {"graveyard": o_.graveyard, "hand": o_.hand, "library": o_.library}[slot["zone"]]
-            aim.append({"card": next(c_ for c_ in zone_ if c_["name"] == nm_), "owner": o_, "slot": slot})
+            same = [c_ for c_ in zone_ if c_["name"] == nm_]
+            named = sum(1 for a_ in aim if a_.get("owner") is o_ and "card" in a_ and a_["card"]["name"] == nm_)
+            if named >= len(same):
+                raise IllegalAction(f"{nm_} is already named. Nothing was paid")
+            aim.append({"card": same[named], "owner": o_, "slot": slot})
             continue
         if w.get("player"):
             if not slot.get("player_ok"):
@@ -5707,6 +5723,9 @@ def annotate_legality(sn: str, v: dict):
         for a in x.get("abilities") or []:
             why = None if started else "the game hasn't started"
             why = why or vp.ability_why_not(p, a["index"], sorcery_ok=main)
+            for sl_ in _pl.card_slots({"name": p.name, "types": ["Instant"]}, a["effect"]) if not a.get("modes") else []:
+                if sl_.get("token_only"):
+                    a["target_options"] = aim_candidates(sn, sl_)     # the only things its dropdown may name
             if why is None and not a.get("modes"):
                 eff_ = _pl.ACT_ONLY_RX.sub("", _pl.ACT_LESS_RX.sub("", a["effect"])).strip()
                 if no_target(_pl.card_slots({"name": p.name, "types": ["Instant"]}, eff_)):
@@ -5823,8 +5842,18 @@ def recheck_picks(seat_name: str, item: dict) -> str | None:
         return f"{item['source']}: the creature that was to fight has left the battlefield: no fight."
     k = gone[0]
     item["picked"] = list(picked[:k])
-    item["slot"] = slots[k]
+    item["slot"] = next_slot(seat_name, slots, item["picked"])
     return f"{item['source']}: what was named for \"{slots[k].get('label', 'a target')}\" has gone: choose it again."
+
+
+def next_slot(seat_name: str, slots: list, picked: list) -> dict:
+    """The slot a question asks now, knowing what is already picked: an option or a card named once is not offered again."""
+    slot = slots[len(picked)]
+    if slot.get("zone") == "option":                     # "choose two"
+        return {**slot, "taken": [p_.get("ref") for p_ in picked if p_]}
+    if slot.get("many"):                                 # "up to two" / "one or two" cards
+        return {**slot, "taken_cards": [[seat(str(p_.get("at") or seat_name)), p_.get("card")] for p_ in picked if p_]}
+    return slot
 
 
 def answer_choice(seat_name: str, item: dict, target: dict) -> list:
@@ -5840,19 +5869,22 @@ def answer_choice(seat_name: str, item: dict, target: dict) -> list:
         raise IllegalAction(f"{item['source']} needs a target: " + ", ".join(c["label"] for c in aim_candidates(seat_name, item["slot"])))
     slots = item.get("slots") or [item["slot"]]
     picked = [*(item.get("picked") or []), target]
+    if not target and item["slot"].get("many"):      # "that's all": no further card is asked for
+        picked += [{}] * (len(slots) - len(picked))
     if target:
         resolve_aim(seat_name, [{**item["slot"], "optional": False}], [target], True)    # refused here if it's not legal, and the choice still waits
         if len(picked) == len(slots):            # the whole set, as the engine will carry it out (e.g. never the same creature twice)
             resolve_aim(seat_name, [{**s_, "optional": True} for s_ in slots], picked, True)
     item["picked"] = picked                      # only now: every check passed
     if len(picked) < len(slots):
-        item["slot"] = slots[len(picked)]
-        if item["slot"].get("zone") == "option":         # "choose two": what is already picked is not offered again
-            item["slot"] = {**item["slot"], "taken": [p_.get("ref") for p_ in picked if p_]}
-        return []
+        item["slot"] = next_slot(seat_name, slots, picked)
+        if not (item["slot"].get("many") and item["slot"].get("optional") and not aim_candidates(seat_name, item["slot"])):
+            return []
+        picked += [{}] * (len(slots) - len(picked))      # "one or two" with nothing left to name: done, with what was named
+        item["picked"] = picked
     if not any(picked):
         return v.resolve_choice(item, [])
-    if item["kind"] == "effect" and len(slots) == 2 and not all(picked):      # the fight's opponent was declined
+    if _is_fight(item) and len(slots) == 2 and not all(picked):      # the fight's opponent was declined
         v.__dict__["pending_choices"] = [x for x in v.__dict__.get("pending_choices", []) if x["id"] != item["id"]]
         return [f"{item['source']}: no fight."]
     aim_ = resolve_aim(seat_name, [{**s_, "optional": True} for s_ in slots], picked, True)
@@ -5882,6 +5914,11 @@ def settle_choices():
             if not opts and not it.get("picked"):
                 v.__dict__["pending_choices"].remove(it)
                 line = f"{it['source']}: no legal target."
+            elif not opts and it["slot"].get("optional") and not _is_fight(it):     # "one or two" with only one to name: done, with what was named
+                try:
+                    line = " ".join(answer_choice(n, it, {}))
+                except Exception as e:                  # noqa: BLE001 — leave it for the seat to answer
+                    print(f"settle_choices: {e}", file=sys.stderr, flush=True)
             elif not opts:                             # the fight's second target has gone: no fight
                 v.__dict__["pending_choices"].remove(it)
                 line = f"{it['source']}: nothing to fight."
