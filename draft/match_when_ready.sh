@@ -170,6 +170,8 @@ fi
 if [ "$FOUR" = 0 ] && [ "$SINGLE" = 0 ]; then
   export TABLE_MATCH=bo3
   [ -z "$COUNTDOWN" ] || export TABLE_MATCH_COUNTDOWN="$COUNTDOWN"
+  # between two games the table asks this draft server who is sideboarding, waits for their Ready and deals the deck they readied
+  export TABLE_DRAFT_URL="$DRAFT_URL"
   PLAN="$PLAN. $([ ${#PAIRS[@]} -eq 1 ] && echo "It is" || echo "Each is") a MATCH: best two out of three, the next game starting by itself on the same table"
 else
   export TABLE_MATCH=single

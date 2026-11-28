@@ -47,14 +47,18 @@
     if (d.over) return `<div class="mr-next"><b>🏆 ${esc(d.score)}.</b><div class="mr-t">${(d.games || []).map(g => `Game ${esc(g.n)}: ${g.draw ? "a draw" : esc(g.winner)}${g.turns ? ` (${esc(g.turns)} turn${g.turns === 1 ? "" : "s"})` : ""}`).join(" · ")}</div><div class="mr-t">The match is over: no further game starts.</div></div>`;
     if (!nx) return d.current ? `<div class="mr-next mr-more"><div class="mr-t">Game ${esc(d.current.n)} is under way: ${esc(d.current.first)} plays first${d.current.chooser && d.current.choice ? ` (${esc(d.current.chooser)} chose to ${esc(d.current.choice)} first)` : ""}. This closes by itself.</div></div>` : "";
     const holding = (nx.holds || []).length, iHold = (nx.holds || []).includes(me);
+    const boarding = nx.sideboarding || [], iBoard = !!me && boarding.includes(me);
     const first = nx.why === "replay" ? `Played again: ${esc(nx.plays_first)} plays first, as before`
       : nx.choice ? `${esc(nx.plays_first)} plays first (${esc(nx.chooser)} chose to ${esc(nx.choice)} first)`
       : `${esc(nx.chooser)} ${nx.why === "drawn" ? "chose for the drawn game and" : "lost and"} chooses who plays first (no roll)`;
-    const when = holding ? `Game ${esc(nx.n)} is waiting for ${esc((nx.holds || []).join(", "))} (at most ${esc(mmss(nx.seconds_left))} more)` : `Game ${esc(nx.n)} starts in <b data-mr-secs>${esc(mmss(nx.seconds_left))}</b>, here, by itself`;
+    const who = [...new Set([...(nx.holds || []), ...boarding])];
+    const when = nx.host_hold ? `The host is holding game ${esc(nx.n)}`
+      : who.length ? `Game ${esc(nx.n)} is waiting for ${esc(who.join(", "))}${!holding ? " to sideboard" : ""} (at most ${esc(mmss(nx.seconds_left))} more)` : `Game ${esc(nx.n)} starts in <b data-mr-secs>${esc(mmss(nx.seconds_left))}</b>, here, by itself`;
+    const side = iBoard ? `<div class="mr-t" data-mr-side>Changing your deck? Do it on your <b>draft page</b> and press <b>Ready for game ${esc(nx.n)}</b> there. <b>Start now</b> here keeps the same deck.</div>` : "";
     const choose = mineToChoose(d) ? `<div class="mr-row" data-mr-choice><button class="mr-b mr-go" data-mr="play">Play first</button><button class="mr-b" data-mr="draw">Draw first</button></div>
         <div class="mr-t">You lost the last game, so the choice is yours. No answer: you play first.</div>` : "";
-    const ctl = isPlayer ? `<div class="mr-row"><button class="mr-b" data-mr="now">Start now</button><button class="mr-b" data-mr="wait" ${iHold ? "disabled" : ""}>${iHold ? "Waiting…" : "Wait"}</button></div>` : "";
-    return `<div class="mr-next"><div>${when}.</div><div class="mr-t">${first}.</div>${choose}${ctl}<div class="mr-err" data-mr-err>${esc(err)}</div></div>`;
+    const ctl = isPlayer ? `<div class="mr-row"><button class="mr-b" data-mr="now">${iBoard ? "Start now, same deck" : "Start now"}</button><button class="mr-b" data-mr="wait" ${iHold ? "disabled" : ""}>${iHold ? "Waiting…" : "Wait"}</button></div>` : "";
+    return `<div class="mr-next"><div>${when}.</div><div class="mr-t">${first}.</div>${side}${choose}${ctl}<div class="mr-err" data-mr-err>${esc(err)}</div></div>`;
   }
   function render(d, g) {
     const tot = g.totals || {};
@@ -85,7 +89,7 @@
     if (expired) { if (!WATCH) store.set("mr.expired", id); if (card) { card.remove(); card = null; } if (pill) { pill.remove(); pill = null; } sig = ""; return publish(); }
     if (!card) { card = document.createElement("div"); card.className = "mr-card"; card.setAttribute("role", "status"); card.setAttribute("aria-live", "polite"); document.body.appendChild(card); }
     if (!pill) { pill = document.createElement("div"); pill.className = "mr-pill"; pill.setAttribute("role", "button"); document.body.appendChild(pill); }
-    const s2 = JSON.stringify([id, d.score, d.over, d.next && [d.next.choice, d.next.holds, d.next.chooser, Math.ceil(d.next.seconds_left)], d.current && d.current.n, seat(), err, live]);
+    const s2 = JSON.stringify([id, d.score, d.over, d.next && [d.next.choice, d.next.holds, d.next.sideboarding, d.next.host_hold, d.next.chooser, Math.ceil(d.next.seconds_left)], d.current && d.current.n, seat(), err, live]);
     if (s2 !== sig) { sig = s2; card.innerHTML = render(d, g); }
     card.classList.toggle("mr-small", live && !expanded);
     pill.textContent = (mineToChoose(d) ? "❓ Play or draw? · " : "🏆 ") + d.score;

@@ -314,7 +314,8 @@ class Draft:
             try:
                 self.sb[int(s)] = {"games": [str(g) for g in st.get("games") or []][-20:], "open": bool(st.get("open")),
                                    "played": st.get("played") if isinstance(st.get("played"), dict) else None,
-                                   "lh": str(st.get("lh") or ""), "unlinked": bool(st.get("unlinked")), "winner": str(st.get("winner") or "")[:40]}
+                                   "lh": str(st.get("lh") or ""), "unlinked": bool(st.get("unlinked")), "winner": str(st.get("winner") or "")[:40],
+                                   "n": st["n"] if isinstance(st.get("n"), int) else None, "started": str(st.get("started") or "")}
             except (TypeError, ValueError, AttributeError):
                 continue
         for s in saved.get("ready") or []:           # an older file has no "ready": nobody is ready
@@ -502,10 +503,12 @@ class Draft:
     def _lh(link) -> str:
         return hashlib.sha256(link.encode()).hexdigest()[:16] if link else ""      # the link carries a key: only a digest of it is ever kept
 
-    def game_finished(self, seat: int, game_id: str, winner: str = "") -> tuple[int, dict]:
+    def game_finished(self, seat: int, game_id: str, winner: str = "", n=None, over: bool = False) -> tuple[int, dict]:
         """The host (or the table watcher) says the game at this seat's table is over. The seat's deck as it was played is kept (so the page
         can show what changed), the ready flag is cleared (the next game waits for everyone to say "Ready for game N" again), and the
-        sideboard step opens. The same game id twice does nothing. Only a person's seat has a sideboard (an agent builds its own deck)."""
+        sideboard step opens. The same game id twice does nothing. Only a person's seat has a sideboard (an agent builds its own deck).
+        n: the finished game's number in its match (else the games this seat has finished are counted). over: that was the match's last
+        game: the ready flag is cleared for the next round, but no sideboard opens for a game that will not be played."""
         with self.lock:
             if not self.done:
                 return 409, {"error": "the draft is not over yet"}
@@ -516,16 +519,58 @@ class Draft:
                 return 400, {"error": "a game id is needed"}
             self._decks_init()
             st = self.sb.setdefault(seat, {"games": [], "open": False, "played": None, "lh": "", "unlinked": False, "winner": ""})
+            num = n if isinstance(n, int) and not isinstance(n, bool) and 0 < n < 100 else None
             if gid in st["games"]:
+                if gid == st["games"][-1] and (num or over):          # (the watcher saw it first; the table knows more)
+                    st["n"] = num or st.get("n")
+                    if over:
+                        st.update(open=False, played=None)
+                    self._write_decks()
                 return 200, {"ok": True, "new": False, "game": len(st["games"])}
             st["games"] = (st["games"] + [gid])[-20:]
             dk = self.decks[seat]
-            st.update(open=True, played={"main": dict(dk["main"]), "basics": dict(dk["basics"])}, unlinked=False,
+            st.update(open=not over, played=None if over else {"main": dict(dk["main"]), "basics": dict(dk["basics"])}, unlinked=False, n=num,
                       lh=self._lh(((self.match or {}).get("links") or {}).get(NAMES[seat])),
                       winner=winner if winner in NAMES.values() else "")
             self.ready.discard(seat)
             self._write_decks()
             return 200, {"ok": True, "new": True, "game": len(st["games"])}
+
+    def between(self, seat: int, body: dict) -> tuple[int, dict]:
+        """The TABLE's look, between two games of its match (and once when the match ends): opens this person's sideboard for the game that
+        just ended and says whether they have pressed Ready; if so, the deck to deal them next. Host only: the reply holds a private deck."""
+        gid = "".join(ch for ch in str(body.get("game")) if ch.isalnum() or ch in "-_.")[:64]
+        over = body.get("over") is True
+        code, out = self.game_finished(seat, body.get("game"), str(body.get("winner") or ""), n=body.get("n"), over=over)
+        if code != 200:
+            return code, out
+        with self.lock:
+            st = self.sb[seat]
+            if not over and st["games"][-1] == gid and not st["open"] and st.get("started") != gid:
+                st.update(open=True, played=st.get("played") or {k: dict(v) for k, v in self.decks[seat].items()})   # (a re-published link had closed it)
+                self._write_decks()
+            ready = seat in self.ready
+            res = {"ok": True, "open": bool(st["open"]), "ready": ready, "total": sum(self._count(seat, self.decks[seat]))}
+            if ready and st["open"]:
+                try:
+                    res["deck"] = self.deck_json(seat)
+                except (SystemExit, OSError, ValueError, KeyError) as e:
+                    return 500, {"error": f"the deck could not be built: {type(e).__name__}"}
+            return 200, res
+
+    def deck_json(self, seat: int) -> dict:
+        """This seat's saved deck as the table plays it (make_deck_json.py, from the same deck .txt the launcher reads)."""
+        import make_deck_json
+        return make_deck_json.build((LIVE / f"deck-{NAMES[seat].lower()}.txt").read_text(), f"{NAMES[seat]} draft deck")[0]
+
+    def game_started(self, seat: int, after: str) -> tuple[int, dict]:
+        """The next game has been dealt on the same table (the link does not change, so nothing else would say so): the sideboard closes."""
+        with self.lock:
+            st = self.sb.get(seat)
+            if st and st["games"] and (not after or st["games"][-1] == after):
+                st.update(open=False, played=None, unlinked=False, started=st["games"][-1])
+                self._write_decks()
+            return 200, {"ok": True}
 
     def _sb_links_changed(self) -> None:
         """After every publish: a seat whose table link went away and came back (or changed) is in a new game: its sideboard closes."""
@@ -559,8 +604,12 @@ class Draft:
             ph = fetch(origin, "/api/phase")
             if not isinstance(ph, dict) or not (ph.get("game_over") or ph.get("winner")):
                 continue
-            gid = (fetch(origin, "/api/game/id") or {}).get("game_id")
-            if gid and self.game_finished(seat, gid, ph.get("winner") if isinstance(ph.get("winner"), str) else "")[1].get("new"):
+            # the id in the SAME reply: a match deals its next game on the same table, and a second request could name the new one
+            gid = ph.get("game_id") or (fetch(origin, "/api/game/id") or {}).get("game_id")
+            m = ph.get("match") if isinstance(ph.get("match"), dict) else {}
+            over = bool(m.get("over"))
+            n = m.get("game") - (0 if over else 1) if isinstance(m.get("game"), int) else None
+            if gid and self.game_finished(seat, gid, ph.get("winner") if isinstance(ph.get("winner"), str) else "", n=n, over=over)[1].get("new") and not over:
                 opened += 1
         return opened
 
@@ -577,7 +626,7 @@ class Draft:
                     self._decks_init()
                 status = "starting" if self.done and all(s in self.ready for s in NAMES) else "waiting"
             st = self.sb.get(seat) or {}
-            sb = {"open": bool(st.get("open")), "over": len(st.get("games") or [])}                   # which game just ended; the next is over + 1
+            sb = {"open": bool(st.get("open")), "over": (st.get("open") and st.get("n")) or len(st.get("games") or [])}   # which game just ended
             if sb["open"]:
                 sb.update(game=sb["over"] + 1, winner=st.get("winner") or "", played=st.get("played"))  # (this seat's own deck as it was played)
             return {"status": status, "link": link, "note": (self.match or {}).get("note", ""),
@@ -1185,6 +1234,18 @@ def make_handler(dr: Draft):
                 if who is None:
                     return self._json(400, {"error": "unknown player"})
                 code, out = dr.game_finished(who, b.get("game"), b.get("winner") or "")
+                return self._json(code, out)
+            if path in ("/api/match/between", "/api/match/game-started"):   # host only: the table itself, between the games of its match
+                if not self._host_only():
+                    return self._json(403, {"error": "host only"})
+                try:
+                    b = json.loads(body or b"{}")
+                    who = {n.lower(): s for s, n in NAMES.items()}.get(str(b.get("player")).lower())
+                except (ValueError, AttributeError):
+                    return self._json(400, {"error": "bad request"})
+                if who is None or who not in HUMANS:
+                    return self._json(400, {"error": "not a person's seat in this draft"})
+                code, out = dr.between(who, b) if path == "/api/match/between" else dr.game_started(who, str(b.get("after") or ""))
                 return self._json(code, out)
             if seat is None:
                 return self._json(403, {"error": "this draft needs your own link"})

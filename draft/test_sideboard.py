@@ -158,6 +158,42 @@ class Deck(SB):
         self.assertTrue(len(line) <= 1)
 
 
+class TheTablesLook(SB):
+    """POST /api/match/between and /game-started: the table itself, between the games of a match on ONE table (2026-11-28)."""
+    def between(self, who="Michael", game="g1", **kw):
+        extra = {k: kw.pop(k) for k in ("n", "over") if k in kw}
+        return self.req("POST", "/api/match/between", {"player": who, "game": game, **extra}, **kw)
+
+    def test_host_only_a_person_only_and_the_deck_only_once_ready(self):
+        self.publish()
+        self.assertEqual(self.between(headers={"Cf-Connecting-Ip": "1.2.3.4"})[0], 403)
+        self.assertEqual(self.between(headers={"Origin": "http://evil.example"})[0], 403)
+        self.assertEqual(self.between(host="evil.example")[0], 403)
+        self.assertEqual(self.between("Claude")[0], 400)
+        code, out, _ = self.between(n=1)
+        self.assertEqual((code, out["open"], out["ready"], "deck" in out), (200, True, False, False))
+        self.assertEqual(self.ready("Michael")[0], 200)
+        out = self.between(n=1)[1]
+        self.assertEqual((out["ready"], sum(c["count"] for c in out["deck"]["mainBoard"])), (True, self.total("Michael")))
+
+    def test_the_match_number_and_the_close_when_the_game_is_dealt(self):
+        self.publish()
+        self.over("Michael", "g1")                                    # the watcher saw it first
+        self.between(n=3)
+        self.assertEqual(self.mine("Michael")["sideboard"]["game"], 4)
+        self.assertEqual(self.req("POST", "/api/match/game-started", {"player": "Michael", "after": "another"})[0], 200)
+        self.assertTrue(self.mine("Michael")["sideboard"]["open"])
+        self.req("POST", "/api/match/game-started", {"player": "Michael", "after": "g1"})
+        self.assertFalse(self.mine("Michael")["sideboard"]["open"])
+        self.assertFalse(self.between(n=3)[1]["open"])                # a late look doesn't open it again
+
+    def test_a_decided_match_clears_ready_and_opens_nothing(self):
+        self.publish(); self.ready("Michael")
+        out = self.between(n=2, over=True)[1]
+        self.assertEqual((out["open"], out["ready"]), (False, False))
+        self.assertFalse(self.mine("Michael")["sideboard"]["open"])
+
+
 class Restart(SB):
     def test_the_sideboard_survives_a_restart_with_its_games_so_a_replay_is_not_a_new_game(self):
         self.publish(); self.over("Michael", "g1")
@@ -177,7 +213,7 @@ class Restart(SB):
 
 
 class StandInTable(BaseHTTPRequestHandler):
-    state = {"over": False, "game": "20261120-210000-p0-ab12", "hits": []}
+    state = {"over": False, "game": "20261120-210000-p0-ab12", "hits": [], "match": None, "phase_game": None}
 
     def log_message(self, *a):
         pass
@@ -185,7 +221,9 @@ class StandInTable(BaseHTTPRequestHandler):
     def do_GET(self):
         self.state["hits"].append(self.path)
         if self.path == "/api/phase":
-            out = {"player": "Sam", "step": 3, **({"game_over": True, "winner": "Sam"} if self.state["over"] else {})}
+            out = {"player": "Sam", "step": 3, **({"game_over": True, "winner": "Sam"} if self.state["over"] else {}),
+                   **({"match": self.state["match"]} if self.state["match"] else {}),
+                   **({"game_id": self.state["phase_game"]} if self.state["phase_game"] else {})}
         elif self.path == "/api/game/id":
             out = {"game": "magic", "game_id": self.state["game"]}
         else:
@@ -200,7 +238,7 @@ class Watcher(SB):
         super().setUp()
         self.t = ThreadingHTTPServer(("127.0.0.1", 0), StandInTable)
         threading.Thread(target=self.t.serve_forever, daemon=True).start()
-        StandInTable.state.update(over=False, game="20261120-210000-p0-ab12", hits=[])
+        StandInTable.state.update(over=False, game="20261120-210000-p0-ab12", hits=[], match=None, phase_game=None)
         self.link = f"http://127.0.0.1:{self.t.server_address[1]}/me?player=Michael#key=MICHAEL-SECRET-KEY-AAAA"
 
     def tearDown(self):
@@ -219,6 +257,19 @@ class Watcher(SB):
         self.assertEqual((m["open"], m["over"], m["winner"]), (True, 1, "Sam"))
         self.assertEqual(self.look(), 0)                                                     # an open sideboard is not asked again
         self.assertEqual(StandInTable.state["hits"].count("/api/game/id"), 1)
+
+    def test_a_match_names_the_game_in_the_same_reply_and_its_last_game_opens_nothing(self):
+        self.publish({"Michael": self.link, "Sam": SAM_LINK})
+        StandInTable.state.update(over=True, phase_game="from-the-phase-reply", match={"game": 3, "over": False})
+        self.assertEqual(self.look(), 1)
+        self.assertEqual(self.mine("Michael")["sideboard"]["game"], 3)                      # game 3 is next
+        self.assertNotIn("/api/game/id", StandInTable.state["hits"])                        # no second request that could name the NEXT game
+        self.dr.game_started(next(s for s, n in S.NAMES.items() if n == "Michael"), "")
+        self.ready("Michael")
+        StandInTable.state.update(phase_game="the-decider", match={"game": 3, "over": True})
+        self.assertEqual(self.look(), 0)
+        self.assertFalse(self.mine("Michael")["sideboard"]["open"])
+        self.assertFalse(self.req("GET", "/api/ready/state")[1]["players"]["Michael"]["ready"])    # the next round asks again
 
     def test_only_public_table_routes_are_read_and_the_key_never_leaves(self):
         self.publish({"Michael": self.link, "Sam": SAM_LINK})

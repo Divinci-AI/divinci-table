@@ -30,7 +30,21 @@ started with `--match bo3` and anything else says so on start-up and plays singl
   recap card; an AI seat plays first; no answer by the time the next game starts is "play first", and the log says it was the default.
   The public log says who chose and what, and the first line of each later game ends "No roll." `POST /api/highroll/start` and START are
   refused for games 2 and 3. (Seen live on 2026-11-14: game 2 of Michael vs Sam rolled dice instead of asking the loser.)
-* Same decks: each seat is rebuilt from its deck file. No sideboarding (see "Not done").
+* Each seat is rebuilt from its deck file; a person who sideboarded gets the new deck (see "Sideboarding between games").
+
+## Sideboarding between games
+
+The table is told where the draft server is: `--match-draft-url` / `TABLE_DRAFT_URL` (`draft/match_when_ready.sh` exports it for a match;
+loopback only). When a game ends and the match goes on, the table asks it (host-only `POST /api/match/between`), which opens each person's
+sideboard on their draft page ("Ready for game N"). The next game then waits, past the countdown, until that person presses **Ready**
+there, and is dealt from the deck they readied. The table writes it beside its saves (`sideboard-p<port>/`, 0600); the launcher's own
+deck file is not touched. The draft's sideboard closes when the game is dealt (`POST /api/match/game-started`).
+
+* The wait ends at `--match-max-wait` (300 s) at the latest, and then, as when the person presses **Start now** on the table's card
+  ("Start now, same deck"), they keep the deck they played last. An edit without Ready never reaches a game.
+* A draft server that is not running (or stops answering) delays nothing. Agents' seats, and a person's seat the autopilot is standing in
+  at, are not waited for. A voided game is replayed with the same decks.
+* After the last game the draft is told the match is over: ready is cleared for the next round and no sideboard opens.
 
 ## What everyone can read: `GET /api/match` (public, no seat key)
 
@@ -52,7 +66,8 @@ For the pages, the launcher and a stream overlay. Never a card, never a key.
 
 `POST /api/match/next {"seat": "Michael", "action": …}` with that seat's own key (`X-Seat-Key`):
 `play` / `draw` (the chooser only, once), `now` (Start now: lifts this seat's own Wait; with nobody else waiting the game starts at once),
-`wait` (holds the next game for this seat, up to `--match-max-wait`). The host's `now` (the brain token, on the laptop) lifts every Wait.
+`wait` (holds the next game for this seat, up to `--match-max-wait`). The host (the brain token, on the laptop) can send `wait`, which
+holds the next game with no time limit, and `now`, which lifts that and every Wait and starts it.
 The host cannot choose play or draw for a player.
 
 `POST /api/match/void` (the host only: the brain token, on the laptop, never through a tunnel): **the game that just ended does not
@@ -100,6 +115,9 @@ by itself. When the match is over it says so, lists each game, and offers nothin
 | Journals (`JOURNALS`), concessions (`CONCEDED`), game over (`GAME_OVER`) | reset |
 | The turn order (`ORDER`) | the seat that plays first, then the other |
 
+Also cleared (2026-11-28): cards announced aloud, "No, I said …", pass counts, the host's corrections, check-in Ready marks. A line of the
+public log from an earlier game is never acted on (a removal notice, charge counts replayed on restore, a seat's recent events).
+
 Kept on purpose: seat keys, devices and proxies (`SEAT_*`), each person's auto-pass, the windows setting, declared decks, declared
 identities, the public event log (a `new-game` event marks the boundary; `/api/game/summary` and the hand page read only the current game)
 and the event ids (every page's cursor stays valid). The hand page forgets its own per-game memory on `table-new-game` (used-once marks,
@@ -110,10 +128,6 @@ mulligan picks, chosen attackers).
 * **A host's own `new-game` / Reset during a match** is not tied into the match: it reshuffles as it always did, and the match keeps
   its score. Use `POST /api/match/void` to replay a game instead.
 
-* **Sideboarding.** The draft page does let a player edit a deck after "I'm ready" (it cancels ready). The table re-reads each seat's deck
-  file when it deals a game, so a sideboard step would be: (1) a pause between games in which the draft server accepts edits again for the
-  two players of that table and shows their sideboard, (2) the launcher re-running `make_deck_json.py` for a changed deck before the
-  countdown ends (40-card check included), (3) the table's "Wait" held until both have pressed ready again. None of it is built.
 * **Four-player and Two-Headed Giant tables** are single games.
 * The public lobby does not offer matches. To offer them, `cloud/roomhost.py` must report a result per MATCH instead of at the first
   `over` it sees, and `/agents/results` would need a score field.

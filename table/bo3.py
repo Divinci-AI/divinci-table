@@ -14,6 +14,9 @@ The rules it holds:
   * a result that should not count (the host's call: void_last) is taken out and that game is played again, same player first;
   * the match ends when a seat has won `need` games (2 of 3), or after `max_games` games (drawn games can make it longer than three:
     the cap stops a match that would never end; then whoever has more wins takes it, and equal wins is a drawn match);
+  * between two games the next one waits for: the countdown; a seat that said Wait; a person still sideboarding (the table says who, from
+    the draft page: `sideboard`); all of those for at most `max_wait`. A seat's Start now lifts its own wait (and keeps its deck). The
+    HOST's hold has no time limit: only the host's Start now lifts it;
   * who goes first: game 1 is the table's own roll (not this file's business). After that there is NO roll: the loser of the previous
     game chooses to play first or draw first. After a drawn game the chooser is whoever chose (or won the roll) for the drawn game.
     A chooser who says nothing by the time the next game starts plays first.
@@ -128,18 +131,44 @@ class Match:
         self.save()
         return True, ""
 
+    def host_wait(self) -> tuple[bool, str]:
+        """The host holds the next game: no countdown, no max_wait, until the host's Start now."""
+        nx = self.next
+        if not nx:
+            return False, "no game is waiting to start"
+        nx.update(host_hold=True, go=False)
+        self.save()
+        return True, ""
+
+    def sideboarding(self, seats: list) -> list:
+        """The seats still choosing their deck for the next game (the table says who, each time it looks). A seat that has pressed Start now
+        is not waited for. Returns the list as it now stands."""
+        nx = self.next
+        if not nx:
+            return []
+        new = [s for s in self.seats if s in seats and s not in (nx.get("skip_sideboard") or [])]
+        if new != (nx.get("sideboarding") or []):
+            nx["sideboarding"] = new
+            self.save()
+        return new
+
     def start_now(self, seat: str | None, now: float) -> tuple[bool, str]:
-        """"Start now": this seat's own Wait is lifted; with nobody else waiting the next game starts at once. seat None: the host (lifts every Wait)."""
+        """"Start now": this seat's own Wait is lifted, and it is no longer waited for as sideboarding (it keeps its deck, unless it already said
+        Ready); with nobody else waiting the next game starts at once. seat None: the host (lifts every Wait and its own hold)."""
         nx = self.next
         if not nx or (seat is not None and seat not in self.seats):
             return False, "no game is waiting to start"
         if seat is None:
-            nx["holds"] = []
+            nx.update(holds=[], host_hold=False)
         elif seat in nx["holds"]:
             nx["holds"].remove(seat)
-        if nx["holds"]:
+        skip = nx.setdefault("skip_sideboard", [])
+        skip += [s for s in (self.seats if seat is None else [seat]) if s not in skip]
+        nx["sideboarding"] = [s for s in nx.get("sideboarding") or [] if s not in skip]
+        waiting = list(dict.fromkeys(list(nx["holds"]) + list(nx["sideboarding"]) + (["the host"] if nx.get("host_hold") else [])))
+        if waiting:
             self.save()
-            return True, f"waiting for {', '.join(nx['holds'])}"
+            return True, f"waiting for {', '.join(waiting)}"
         nx["go"] = True
         self.save()
         return True, ""
@@ -169,11 +198,11 @@ class Match:
 
     def due(self, now: float) -> bool:
         nx = self.next
-        if not nx or self.over:
+        if not nx or self.over or nx.get("host_hold"):
             return False
         if nx["go"] or now >= nx["hard_due"]:
             return True
-        return not nx["holds"] and now >= nx["due"]
+        return not nx["holds"] and not nx.get("sideboarding") and now >= nx["due"]
 
     def take_next(self, now: float) -> dict | None:
         """The next game starts: its number, who plays first, who chose and how. A chooser who said nothing plays first ("default")."""
@@ -200,11 +229,12 @@ class Match:
                "games": [dict(g) for g in self.games], "current": dict(self.current) if self.current else None,
                "over": self.over, "winner": self.winner, "next": None}
         if nx:
-            waiting = bool(nx["holds"]) and not nx["go"]
+            waiting = bool(nx["holds"] or nx.get("sideboarding")) and not nx["go"]
             left = (nx["hard_due"] if waiting else nx["due"]) - now
             out["next"] = {"n": nx["n"], "chooser": nx["chooser"], "why": nx["why"], "choice": nx["choice"], "how": nx["how"],
                            "plays_first": (nx["chooser"] if nx["choice"] == PLAY else self.other(nx["chooser"])) if nx["choice"] else None,
-                           "default": PLAY, "holds": list(nx["holds"]), "seconds_left": round(max(0.0, 0.0 if nx["go"] else left), 1),
+                           "default": PLAY, "holds": list(nx["holds"]), "sideboarding": list(nx.get("sideboarding") or []), "host_hold": bool(nx.get("host_hold")),
+                           "seconds_left": round(max(0.0, 0.0 if nx["go"] else left), 1),
                            "countdown": self.countdown, "max_wait": self.max_wait}
         elif not self.over and self.current:
             out["next_first"] = "the loser of this game chooses (no roll)"

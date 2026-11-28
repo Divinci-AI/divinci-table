@@ -119,6 +119,9 @@ ap.add_argument("--match-countdown", type=float, default=float(os.environ.get("T
                 help="bo3: seconds between a game's end and the next game's start (players can press Start now, or Wait)")
 ap.add_argument("--match-max-wait", type=float, default=float(os.environ.get("TABLE_MATCH_MAX_WAIT") or 300.0),
                 help="bo3: the longest a player's Wait can hold the next game back, in seconds")
+ap.add_argument("--match-draft-url", default=os.environ.get("TABLE_DRAFT_URL") or "",
+                help="bo3: the draft server on this laptop (http://127.0.0.1:8820). Between two games the table opens each person's sideboard "
+                     "there, waits (at most --match-max-wait) for their Ready, and deals the next game from that deck. Not running: no wait")
 ap.add_argument("--token-file", default=None,
                 help="where to write the brain token (default table/.brain-token); a second server, e.g. a "
                      "test run, needs its own so it doesn't lock the live game's brain out")
@@ -1243,7 +1246,7 @@ def migrate_charge_lines():
     log gets the log's total if the engine has fewer. Once: max, not a sum, so a host's own fix-up and a second restore change nothing."""
     tot: dict = {}
     rx = re.compile(r"put (\d+) charge counters? on .+? #(\d+)(?: \(|\.|$)", re.I)
-    for e in EVENTS:
+    for e in game_events():
         m = e.get("type") == "say" and rx.search(e.get("text") or "")
         if m:
             k = (e.get("speaker"), int(m.group(2)))
@@ -1254,6 +1257,14 @@ def migrate_charge_lines():
         if p is not None and p.charge < n:
             print(f"restore: {who} #{pid} {p.name}: charge {p.charge} -> {n} (from the game log)", flush=True)
             p.charge = n
+
+
+def game_events() -> list:
+    """This game's events: those after the last `new-game` (a match plays several games on one log, and nothing in game 2 may act on a line
+    from game 1)."""
+    with EV_LOCK:
+        i = next((i for i in range(len(EVENTS) - 1, -1, -1) if EVENTS[i].get("type") == "new-game"), -1)
+        return EVENTS[i + 1:]
 
 
 def instant_speed(vp) -> list[str]:
@@ -4449,6 +4460,132 @@ def match_recap_lines(winner, totals: dict, summary: dict) -> list:
     return out
 
 
+# ── sideboarding between games: the draft server (on this laptop) holds each person's deck. The table asks it, between two games and once
+# when the match ends, over its host-only routes (draft/draft_server.py, "sideboarding"). Nothing here ever stops a game: a draft server
+# that is not running, or does not know the route, means "the same decks, no wait".
+SIDEBOARD: dict = {"key": None, "decks": {}, "sig": {}, "skip": set(), "fails": 0, "last": 0.0, "closing": [], "told": set()}
+SIDEBOARD_LOCK = threading.Lock()
+SIDEBOARD_EVERY = 1.0                                  # seconds between two looks
+
+
+def sideboard_url() -> str:
+    """The draft server's address, only ever a loopback one: the reply holds a person's deck, and the route is the host's."""
+    from urllib.parse import urlsplit
+    u = urlsplit(args.match_draft_url or "")
+    return f"http://{u.netloc}" if u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost", "::1") else ""
+
+
+def sideboard_call(path: str, body: dict) -> tuple[int, dict]:
+    """(status, reply); status 0: no answer."""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(sideboard_url() + path, data=json.dumps(body).encode(), method="POST", headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=2) as r:
+            d = json.loads(r.read(1_000_000) or b"{}")
+            return r.status, d if isinstance(d, dict) else {}
+    except urllib.error.HTTPError as e:
+        return e.code, {}
+    except (OSError, ValueError):
+        return 0, {}
+
+
+def sideboard_poll(force: bool = False):
+    """One look at the draft server for the game that has just ended: who is still sideboarding (the next game waits for them), and the deck
+    of each person who has said Ready. After the last game of the match: told once, so nobody is asked to sideboard for nothing."""
+    if MATCH is None or not sideboard_url() or not GAME_OVER.get("over") or not MATCH.games:
+        return
+    with SIDEBOARD_LOCK:
+        gid, over, n = MATCH.games[-1].get("game_id"), MATCH.over, MATCH.games[-1].get("n")
+        if (not over and (not MATCH.next or MATCH.next.get("why") == "replay")) or (not force and time.time() - SIDEBOARD["last"] < SIDEBOARD_EVERY):
+            return
+        SIDEBOARD["last"] = time.time()
+        if SIDEBOARD["key"] != (gid, over):
+            SIDEBOARD.update(key=(gid, over), decks={}, skip=set(), fails=0, told=set())
+        waiting, answered = [], False
+        for sn in MATCH.seats:
+            if sn in SIDEBOARD["skip"] or (over and sn in SIDEBOARD["told"]):
+                continue
+            code, d = sideboard_call("/api/match/between", {"player": sn, "game": gid, "n": n, "winner": MATCH.games[-1].get("winner") or "", "over": over})
+            if code == 0:
+                break
+            answered = True
+            if code in (400, 403, 404):                # a seat with no sideboard (an agent), or a draft server without this: not asked again
+                SIDEBOARD["skip"].add(sn)
+                continue
+            if code != 200:
+                continue
+            SIDEBOARD["told"].add(sn)
+            if d.get("ready") and isinstance(d.get("deck"), dict):
+                SIDEBOARD["decks"][sn] = d["deck"]
+            else:
+                SIDEBOARD["decks"].pop(sn, None)
+                if d.get("open") and played_by(sn).get("kind") != "autopilot":      # (a person's seat the autopilot is standing in at: no wait)
+                    waiting.append(sn)
+        else:
+            answered = True
+        SIDEBOARD["fails"] = 0 if answered else SIDEBOARD["fails"] + 1
+        if over:
+            return
+        with VP_LOCK:
+            if not MATCH.next or MATCH.games[-1].get("game_id") != gid:
+                return
+            before = list(MATCH.next.get("sideboarding") or [])
+            if answered:
+                now_ = MATCH.sideboarding(waiting)
+            elif SIDEBOARD["fails"] >= 3:               # it stopped answering: nobody can press Ready, so nobody is waited for
+                now_ = MATCH.sideboarding([])
+            else:
+                return
+            if now_ != before:
+                emit("match", kind="sideboard", game=MATCH.next["n"], waiting=now_)
+
+
+def sideboard_apply(n: int) -> list:
+    """Game `n` is about to be dealt: each person who said Ready gets that deck. It is written beside the table's saves (the launcher's own
+    deck file is left alone) and DECK_OF points at it, so a restored table deals it too. A deck the engine can't load changes nothing."""
+    from player import VirtualPlayer
+    done = []
+    if MATCH is None or not MATCH.games or SIDEBOARD["key"] != (MATCH.games[-1].get("game_id"), False):
+        return done
+    decks, SIDEBOARD["decks"] = SIDEBOARD["decks"], {}        # (no SIDEBOARD_LOCK here: the caller holds PHASE_LOCK, and a look holds that lock)
+    folder = Path(os.environ.get("TABLE_SAVES_DIR") or RESEARCH) / f"sideboard-p{args.port}"
+    for sn, d in decks.items():
+        try:
+            old = json.loads(Path(DECK_OF[sn]).read_text())
+            cards = d["mainBoard"]
+            if sum(int(c.get("count", 1)) for c in cards) < 40:
+                raise ValueError("under 40 cards")
+            new = {**old, "mainBoard": cards}          # (the name and the starting life stay this table's)
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            f = folder / f"{re.sub(r'[^A-Za-z0-9_-]', '_', sn)}-g{n}.json"
+            fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                json.dump(new, fh)
+            VirtualPlayer(str(f), sn)                  # loads, or the old deck stays
+            DECK_OF[sn] = str(f)
+            done.append(sn)
+        except Exception as e:                         # noqa: BLE001
+            print(f"sideboard: {sn}'s deck could not be used ({type(e).__name__}): the same deck as last game", file=sys.stderr, flush=True)
+            emit("table-note", kind="host", text=f"{sn}'s new deck could not be loaded: {sn} plays the same deck as last game.")
+    return done
+
+
+def sideboard_close_later(replay: bool = False):
+    """The next game has begun: each person's sideboard on the draft page closes (tried again if the draft server doesn't answer)."""
+    if not sideboard_url():
+        return
+    gid = MATCH.games[-1].get("game_id") if MATCH.games and not replay else None    # (a replay: whichever sideboard is open, the voided game's)
+    SIDEBOARD["closing"] = [(sn, gid, 0) for sn in MATCH.seats]
+
+
+def sideboard_close():
+    todo, SIDEBOARD["closing"] = SIDEBOARD["closing"], []
+    for sn, gid, tries in todo:
+        if sideboard_call("/api/match/game-started", {"player": sn, "after": gid})[0] == 0 and tries < 20:
+            SIDEBOARD["closing"].append((sn, gid, tries + 1))
+
+
 def match_game_finished(winner, totals: dict, summary: dict):
     """finish_game calls this: the result goes into the match, the public log says the score, and either the next game's countdown starts
     (with the loser asked whether to play or draw first) or the match is over. VP_LOCK is the caller's or taken here (re-entrant)."""
@@ -4466,7 +4603,9 @@ def match_game_finished(winner, totals: dict, summary: dict):
             return
         nx = MATCH.next
         why = (f"{nx['chooser']} lost game {g['n']}" if nx["why"] == "lost" else f"game {g['n']} was drawn, and {nx['chooser']} chose (or won the roll) for it")
-        line = (f"{res}. {MATCH.score()}. Game {nx['n']} starts in {MATCH.countdown:g} seconds on this table: nobody needs a new link. "
+        line = (f"{res}. {MATCH.score()}. Game {nx['n']} starts in {MATCH.countdown:g} seconds on this table"
+                + (" (a person sideboarding on the draft page is waited for until they press Ready)" if sideboard_url() else "")
+                + ": nobody needs a new link. "
                 f"No roll: {why}, so {nx['chooser']} chooses to play first or draw first.")
         emit("say", speaker="Table", text=line, action="match", auto=True, speech=f"{res}. {MATCH.score()}.")
         emit("attention", kind="match-choice", addressee=nx["chooser"], text=f"You choose for game {nx['n']}: play first or draw first.")
@@ -4490,7 +4629,7 @@ def match_choose(seat: str, choice: str, how: str = "chose") -> tuple[int, dict]
 
 
 def match_next_request(seat: str | None, action: str) -> tuple[int, dict]:
-    """POST /api/match/next: play | draw (the chooser), now (Start now), wait (Wait). seat None is the host (now only)."""
+    """POST /api/match/next: play | draw (the chooser), now (Start now), wait (Wait). seat None is the host (now, or wait: a hold)."""
     if MATCH is None:
         return 409, {"error": "this table plays single games"}
     if action in (bo3_mod.PLAY, bo3_mod.DRAW):
@@ -4498,10 +4637,12 @@ def match_next_request(seat: str | None, action: str) -> tuple[int, dict]:
             return 403, {"error": "the choice is the player's own"}
         return match_choose(seat, action)
     with VP_LOCK:
-        if action == "wait" and seat is not None:
-            ok, why = MATCH.wait(seat, time.time())
+        if action == "wait":
+            ok, why = MATCH.host_wait() if seat is None else MATCH.wait(seat, time.time())
             if ok:
-                emit("match", kind="wait", by=seat, game=MATCH.next["n"])
+                emit("match", kind="wait", by=seat or "host", game=MATCH.next["n"])
+                if seat is None:
+                    emit("say", speaker="Table", text=f"The host is holding game {MATCH.next['n']}.", action="match", auto=True, speech="")
         elif action == "now":
             ok, why = MATCH.start_now(seat, time.time())
             if ok:
@@ -4578,6 +4719,11 @@ def table_reset_for_new_game():
     CONCEDED.clear()
     GAME_OVER.clear(); GAME_OVER.update(over=False, order=[], winner=None)
     SPOKEN.clear()
+    PASS_COUNT.clear(); HOST_FIXES.clear(); READY.clear()
+    ANNOUNCED_AT.clear(); LAST_ANNOUNCED.update(seat=None, names=[], at=0.0)   # "No, I said …" and the repeat guard
+    with CONVO_LOCK:
+        CONVO["recent"].clear(); CONVO["announced"].clear()                    # cards announced aloud belonged to the last game
+    LAST_PLAY.update(cards=[], at=0.0); UNKNOWN_VOICE.clear()
     _pl.DIED_THIS_TURN[0] = False                          # "if a creature died this turn"; DEATH_TICK only ever counts up, on purpose
     _pl.DEATH_TICK[0] += 1
 
@@ -4596,6 +4742,8 @@ def match_start_next_game() -> bool:
         if any(v.fair for v in VPS.values()) and not FAIR.get("revealed"):
             FAIR["revealed"] = True                        # the finished game's shuffle proof is published before its seeds are replaced
             emit("fair", kind="revealed", **fair_public())
+        readied = sideboard_apply(nx["n"]) if nx["why"] != "replay" else []
+        sideboard_close_later(replay=nx["why"] == "replay")
         table_reset_for_new_game()
         first, second = nx["first"], MATCH.other(nx["first"])
         ORDER[:] = [first, second]
@@ -4603,6 +4751,9 @@ def match_start_next_game() -> bool:
                         note="no roll after game 1: the loser of the previous game chooses")
         MATCH.game_started(FAIR.get("game") or "", first, chooser=nx["chooser"], choice=nx["choice"], how=nx["how"])
         emit("new-game", match_game=nx["n"], first=first)
+        if readied:                                        # the same words whether or not a card was changed
+            emit("say", speaker="Table", text=f"{' and '.join(readied)}: ready on the draft page; game {nx['n']} is dealt from that deck.",
+                 action="match", auto=True, speech="")
         emit("fair", kind="sealed", **fair_public())
         emit("match", kind="start", game=nx["n"], first=first, chooser=nx["chooser"], choice=nx["choice"], how=nx["how"], wins=dict(MATCH.wins), score=MATCH.score())
         line = f"Game {nx['n']} of the match ({MATCH.score()}). {first} plays first: {nx['chooser']} chose to {nx['choice']} first. No roll."
@@ -4616,8 +4767,15 @@ def match_start_next_game() -> bool:
 
 def match_tick():
     try:
-        if MATCH is not None and MATCH.next and GAME_OVER.get("over") and MATCH.due(time.time()):
+        if MATCH is None:
+            return
+        if SIDEBOARD["closing"]:
+            sideboard_close()
+        if GAME_OVER.get("over") and MATCH.next and MATCH.due(time.time()):
+            sideboard_poll(force=True)                 # one fresh look before dealing: a Ready (or an Unready) a moment ago counts
             match_start_next_game()
+        elif GAME_OVER.get("over"):
+            sideboard_poll()
     except Exception as e:                                 # noqa: BLE001 — never let the loop die
         import traceback
         print(f"match: starting the next game failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
@@ -6641,8 +6799,7 @@ class H(BaseHTTPRequestHandler):
                 v["announced_by_others"] = list(CONVO["announced"][-30:])
             v["life_table"] = self._life_table()
             v["humans"] = HUMANS
-            with EV_LOCK:
-                v["recent_events"] = [e for e in EVENTS if e["type"] in ("heard", "shown", "attention", "life")][-15:]
+            v["recent_events"] = [e for e in game_events() if e["type"] in ("heard", "shown", "attention", "life")][-15:]
             return self._send(200, v)
         if self.path == "/api/state":
             with T.lock:
@@ -8218,10 +8375,9 @@ class H(BaseHTTPRequestHandler):
                     # Someone cast removal or a wipe at this seat (the table raised a 'removal' attention for it): this seat applies it to ITS
                     # OWN permanents, exactly what the spell says, once per event, within 15 minutes. Nothing else can be destroyed this way.
                     import oracle
-                    with EV_LOCK:
-                        evs = [e for e in EVENTS if e.get("type") == "attention" and e.get("kind") == "removal"
-                               and str(e.get("addressee", "")).lower() == VP.name.lower() and e["id"] not in REMOVAL_APPLIED
-                               and time.time() - e.get("ts", 0) < 900]
+                    evs = [e for e in game_events() if e.get("type") == "attention" and e.get("kind") == "removal"
+                           and str(e.get("addressee", "")).lower() == VP.name.lower() and e["id"] not in REMOVAL_APPLIED
+                           and time.time() - e.get("ts", 0) < 900]
                     # Which removal: the event id when the caller names it (`event`), else the newest one this seat can apply. One the table can't apply
                     # (damage-type, "do it by hand") is marked done when named, and is skipped by the no-id default: a Plasma Cascade aimed at a bot
                     # once blocked every older destroy behind it for 15 minutes.

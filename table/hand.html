@@ -2019,6 +2019,12 @@ addEventListener("table-new-game", () => {
   mullPick = []; mullSig = ""; mullArm = 0; window.__matScrolled = false;
   try { attackers.clear(); lastAttack = []; } catch {}
   alert = null; try { fanClose(); } catch {}
+  // floating mana, picks and open panels (retro 2026-11-28): step names repeat from game to game, so a saved pool could come back to life
+  MPOOL = { key: "", items: [] }; try { localStorage.removeItem(poolKey()); } catch {} window.__manaPool = [];
+  payMode = "auto"; payFor = ""; payPick.clear(); paySig = "";
+  blockPick = {}; survBin.clear(); takeArm = {}; survOrder = []; survSig = "";
+  asOpen = false; asWho = {}; asTarget = ""; asSig = ""; asPinSig = ""; atkTarget = "";
+  matSel = null; gyOpen = ""; gyBeam = null; FANNED.clear(); BL_PREV.clear(); myTurnShown = null; uiUntap = false; endArmed = 0; noAttackArm = 0;
   load(); refreshPhase();
 });
 </script>
