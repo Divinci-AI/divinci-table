@@ -229,12 +229,18 @@ json.dump({'name':'t','commander':None,'startingLife':20,'mainBoard':[{**C[n],'c
         await newTurn(); await reload(); posts.length = 0;
         await page.evaluate(() => scrollTo(0, 0)); await sleep(200);
         const row = card(targ); await bring(row, 500); const y0 = await page.evaluate(() => scrollY); const b = await row.boundingBox();
-        await T("touchStart", b.x + 30, b.y + 12); for (let i = 1; i <= 8; i++) { await T("touchMove", b.x + 30, b.y + 12 - i * 25); await sleep(16); } await T("touchEnd"); await sleep(500);
+        // that swipe leaves the page gliding (momentum) for a while after the finger is up, longer on a busy machine: wait until it has stopped, or
+        // the glide is read below as the grip scrolling the page
+        const still = () => page.evaluate(() => new Promise(done => { const t0 = performance.now(); let y = scrollY, since = t0, frames = 0;
+          (function f() { const now = performance.now(); if (scrollY !== y) { y = scrollY; since = now; frames = 0; } else frames++;
+            if ((frames >= 10 && now - since >= 300) || now - t0 > 8000) return done(); requestAnimationFrame(f); })(); }));
+        await T("touchStart", b.x + 30, b.y + 12); for (let i = 1; i <= 8; i++) { await T("touchMove", b.x + 30, b.y + 12 - i * 25); await sleep(16); } await T("touchEnd"); await sleep(500); await still();
         check((await page.evaluate(() => scrollY)) > y0 + 60, "a finger dragged up on a creature's row scrolls the page as before", [y0, await page.evaluate(() => scrollY)]);
         check(posts.length === 0 && (await lit()) === "", "…and sends nothing");
-        await bring(grip(tric), 420); const ys = await page.evaluate(() => scrollY); const [gx, gy] = await mid(grip(tric));
+        await bring(grip(tric), 420); await still(); const ys = await page.evaluate(() => scrollY); const [gx, gy] = await mid(grip(tric));
         await T("touchStart", gx, gy); for (let i = 1; i <= 6; i++) { await T("touchMove", gx + i * 6, gy - i * 12); await sleep(16); } await sleep(100);
-        check((await page.evaluate(() => scrollY)) === ys && await page.locator(".eqghost").count() === 1, "a finger dragged from the GRIP does not scroll the page (touch-action: none): it carries the Equipment", [ys, await page.evaluate(() => scrollY)]);
+        const ye = await page.evaluate(() => scrollY), carried = await page.locator(".eqghost").count();
+        check(ye === ys && carried === 1, "a finger dragged from the GRIP does not scroll the page (touch-action: none): it carries the Equipment", { before: ys, after: ye, labels: carried });
         await T("touchMove", 6, 300); await sleep(60); await T("touchEnd"); await sleep(400);
         check(equips().length === 0 && await page.locator(".eqghost, .eqdrop").count() === 0, "let go over nothing: no equip, the label and the lights are gone", equips());
       }
