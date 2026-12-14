@@ -5497,6 +5497,30 @@ def _manual(cls):
             said += self.on_enchantment_enters(p)
         return said
 
+    def reanimate(self, name, tapped=False):
+        """Graveyard → battlefield: the host's ruling, for a return the table did not carry out. It enters as any permanent does."""
+        c = next((c for c in reversed(self.graveyard) if c["name"].lower() == str(name).strip().lower()), None)
+        if c is None:
+            raise IllegalAction(f"no '{name}' in the graveyard")
+        if not set(c.get("types") or []) & {"Artifact", "Battle", "Creature", "Enchantment", "Land", "Planeswalker"}:
+            raise IllegalAction(f"{c['name']} is not a permanent card: it can't be on the battlefield")
+        if "Aura" in (c.get("subtypes") or []):
+            raise IllegalAction(f"{c['name']} is an Aura: it needs something to enchant, which this can't choose")
+        self.graveyard.remove(c)
+        p = Perm(c, sick=True, tapped=tapped)
+        if p.is_("Planeswalker"):
+            p.counters = int(c.get("loyalty") or 0)
+        self.battlefield.append(p)
+        said = [f"{c['name']} returns from my graveyard to the battlefield" + (" tapped" if tapped else "") + " (the host's ruling)."]
+        said += self.creature_entered(p)
+        if p.is_("Land"):
+            said += self.land_enters(p)
+        said += self.enter_effects(p, lambda card, cands: max(cands, key=lambda k: self.stats(k)[0]))
+        said += self.saga_entered(p)
+        if p.is_("Enchantment"):
+            said += self.on_enchantment_enters(p)
+        return said + self.left_graveyard()
+
     def blink(self, ref):
         """Exile one of its permanents and return it: a new object (no counters, untapped, summoning
         sick), its Auras fall off, and its enters-the-battlefield effects trigger again."""
@@ -6047,7 +6071,7 @@ def _manual(cls):
         # 2026-11-13: this shortcut used to take ANY effect with "draw N cards" in it and do only the draw: Gaseous Anomaly ("Draw two cards.
         # Create a tapped Planet land token named New Planet …") drew two and never made the land, with nothing said about it. It now takes an
         # effect that is only the draw; an effect with more to it goes to the shared sentence engine below when that knows all of it.
-        if m and not re.search(r"\bdraws? (a|an|one|two|three) cards?\b.*\bthen\b", e) and (len(self._sentences(self._plain(eff))) == 1 or not self.can_run(eff, src.name)):
+        if m and not re.match(r"(scry|surveil) \d", e) and not re.search(r"\bdraws? (a|an|one|two|three) cards?\b.*\bthen\b", e) and (len(self._sentences(self._plain(eff))) == 1 or not self.can_run(eff, src.name)):
             n = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3}[m.group(1)]
             run = lambda: (self.draw(n), [f"{src.name}: I draw {n} card{'s' if n != 1 else ''}."])[1]
         elif re.match(r"(scry|surveil) (\d)", e):
@@ -6056,7 +6080,15 @@ def _manual(cls):
             bad = [b for b in (bottom or []) if b.lower() not in [n.lower() for n in self.peek(k)]]
             if bad:
                 raise IllegalAction(f"{', '.join(bad)} is not among the top {k} of your library")
+            then_ = re.sub(r"\s*\([^)]*\)", "", eff).strip()[len(word) + 2:].strip(" .,")    # B'Elanna: "Surveil 2, then you may reveal…"
             def run():
+                then_said = []
+                if then_:                                          # the rest is not something the table does: it is said, never dropped
+                    self.todo.append(f"{src.name}: {then_}")
+                    then_said = [f"{src.name}: by hand: {then_}"]
+                if bottom is None and self.__dict__.get("asks") and not probing():       # nothing named: the seat looks and chooses
+                    self.__dict__["pending_" + word] = self.__dict__.get("pending_" + word, 0) + k
+                    return [f"{src.name}: I {word} {k}."] + then_said
                 self.last_peek = self.peek(k)
                 out = []
                 for b in (bottom or []):
@@ -6065,7 +6097,7 @@ def _manual(cls):
                     else:
                         self.graveyard.append(self.take_from_top(b, k))
                     out.append(b)
-                return [f"{src.name}: I {word} {k}" + (f" and put {len(out)} on the {'bottom' if word == 'scry' else 'graveyard'}." if out else " and keep them on top.")]
+                return [f"{src.name}: I {word} {k}" + (f" and put {len(out)} on the {'bottom' if word == 'scry' else 'graveyard'}." if out else " and keep them on top.")] + then_said
             run = run
         elif e.startswith("search your library for") and re.search(r"basic land card|forest card|plains card|island card|swamp card|mountain card", e):
             dest = "battlefield" if "onto the battlefield" in e else "hand"
@@ -6191,7 +6223,7 @@ def _manual(cls):
 
     for f in (mana_words, ability_why_not, zone_abilities, activate_zone, hand_card, hand_or_exile, top_sources, top_cast_card, top_castable, perm, ability_list, abilities, clear_until_eot, station, equip, landcycle, own_death, creature_died, tapped_triggers, begin_combat, end_step, activate, begin_turn, upkeep, manual_land, manual_cast, manual_attack, attack_refusal, attack_report, attack_triggers,
               combat_damage, move, release_exiled, search_library, make_token, make_tokens, discard, mill, peek, topdeck, take_from_top, manual, host_temp, bottom,
-              shuffle_library, mulligan, put, blink, cast_face_down, manifest, turn_up):
+              shuffle_library, mulligan, put, reanimate, blink, cast_face_down, manifest, turn_up):
         setattr(cls, f.__name__, f)
     return cls
 
@@ -6364,7 +6396,7 @@ def brain_view(p: VirtualPlayer) -> dict:
         "commander_card": None if p.commander is None else
             {"name": p.commander["name"], "cost": p.commander["manaCost"], "text": p.commander["text"],
              "castable_now": p.commander["name"] in castable},
-        "permanents": [{"id": x.id, "name": x.name, "type": type_line(x), "tapped": x.tapped, "sick": x.sick,
+        "permanents": [{"id": x.id, "name": x.name, "type": type_line(x), "tapped": x.tapped, "sick": x.sick and "Haste" not in p.kws(x, my_turn=True),
                         "face_down": x.face_down, "turn_up_cost": (" ".join(face_cost(x.card)) if face_cost(x.card)
                                                                    else x.card.get("manaCost")) if x.face_down else None,
                         "token": x.token, "attached_to": x.attached_to, "role": x.role,

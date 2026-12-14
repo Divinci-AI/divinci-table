@@ -312,6 +312,8 @@ def main():
     td.add_argument("text", nargs="+"); td.add_argument("--for", dest="for_", default="")
     ak = sub.add_parser("ask", help='a question to the table, shown as coming from this seat: ask "Which card?" --option "Sol Ring"')
     ak.add_argument("text"); ak.add_argument("--option", action="append", default=[]); ak.add_argument("--to", default="")
+    rt = sub.add_parser("return", help="host: a card in this seat's graveyard returns to the battlefield (enter triggers fire)")
+    rt.add_argument("name"); rt.add_argument("--tapped", action="store_true")
     go = sub.add_parser("graveyard-out", help="a card leaves your graveyard (stolen, exiled, returned)")
     go.add_argument("name"); go.add_argument("--to", default="", help='e.g. "to Sam\'s battlefield"')
     sub.add_parser("phase", help="whose turn, which step, who still holds priority")
@@ -467,6 +469,8 @@ def main():
         print(json.dumps(r["added"])); return
     if a.cmd == "todo":                         # one item per argument
         print(json.dumps(req("POST", "/api/todo", {"items": [{"text": t, "for": a.for_} for t in a.text]})["added"])); return
+    if a.cmd == "return":
+        return act("return", name=a.name, tapped=a.tapped)
     if a.cmd == "graveyard-out":
         return act("graveyard-out", name=a.name, to=a.to)
     if a.cmd == "phase":
