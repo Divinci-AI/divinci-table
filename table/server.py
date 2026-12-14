@@ -372,6 +372,10 @@ def can_block(blocker, attacker) -> bool:
     return block_refusal(blocker, attacker) is None
 
 
+def _controller_name(holder, p) -> str:
+    return __import__("player").controller(holder, p).name
+
+
 def aim_candidates(seat_name: str, slot: dict) -> list[dict]:
     """Everything that slot may legally aim at: public information, as [{at, ref, label}] (players too, for "any target")."""
     if slot.get("zone") == "option":                   # a choice that isn't a target (a mode, a colour, pay or not): its own listed options
@@ -387,11 +391,12 @@ def aim_candidates(seat_name: str, slot: dict) -> list[dict]:
     for n, o in VPS.items():
         if is_out(n):
             continue
-        if (slot.get("side") == "own" and n != seat_name) or (slot.get("side") == "opp" and n in team):
-            continue
         for p in o.battlefield:
+            c = _controller_name(o, p)                 # whose it is, not where it lies (an Aura on another seat's creature)
+            if (slot.get("side") == "own" and c != seat_name) or (slot.get("side") == "opp" and c in team):
+                continue
             if aim_refusal(seat_name, slot, o, p) is None:
-                out.append({"at": n, "ref": f"#{p.id}", "label": (("your " if n == seat_name else f"{n}'s ") + o.shown(p)
+                out.append({"at": n, "ref": f"#{p.id}", "label": (("your " if c == seat_name else f"{c}'s ") + o.shown(p)
                                                                     + (f" {'%d/%d' % o.stats(p)}" if p.is_("Creature") and not p.face_down else ""))})
     if slot.get("player_ok"):                          # "any target" is every player, yourself and a teammate included; "an opponent" is not
         for n in turn_order():
@@ -585,9 +590,10 @@ def resolve_aim(seat_name: str, slots: list, wanted: list, pilot: bool):
         o = VPS[at]
         p = o.perm(str(w.get("ref", "")))
         why = aim_refusal(seat_name, slot, o, p)
-        if why is None and slot.get("side") == "own" and at != seat_name:
+        c = _controller_name(o, p)
+        if why is None and slot.get("side") == "own" and c != seat_name:
             why = f"{o.shown(p)} isn't yours"
-        if why is None and slot.get("side") == "opp" and (at == seat_name or at in teammates(seat_name)):
+        if why is None and slot.get("side") == "opp" and (c == seat_name or c in teammates(seat_name)):
             why = f"{o.shown(p)} isn't an opponent's"
         if why is None and p in picked:
             why = f"{o.shown(p)} is already named"
@@ -5562,7 +5568,8 @@ def held_check(caster: str) -> str | None:
             else:
                 a["owner"] = o
                 why = aim_refusal(caster, slot, o, p, ward=False)
-                if why is None and ((slot.get("side") == "own" and o.name != caster) or (slot.get("side") == "opp" and o.name in team)):
+                c = _controller_name(o, p)
+                if why is None and ((slot.get("side") == "own" and c != caster) or (slot.get("side") == "opp" and c in team)):
                     why = f"{o.shown(p)} changed controller"
         elif a.get("card") is not None and slot.get("zone") == "graveyard":
             if not any(c is a["card"] for c in a["owner"].graveyard):
@@ -6038,9 +6045,9 @@ def drain_outboxes():
                 import player as _pl
                 for o in opponents_of(v.name)[:1 if it.get("first_only") else None]:
                     if o in VPS:
-                        said_, left_ = VPS[o].run_effects(None, it["sentence"])
+                        said_, left_ = VPS[o].run_for(it.get("source") or v.name, it["sentence"])
                         for x in said_:
-                            emit("say", speaker=o, text=f"{it.get('source') or v.name}: {x}", action="trigger", auto=True)
+                            emit("say", speaker=o, text=_headed(it.get("source") or v.name, x), action="trigger", auto=True)
                     else:
                         emit("attention", kind="effect", addressee=o, text=f"{it.get('source') or v.name}: {it['sentence']}. That's yours to do.")
             elif k == "others-run":                    # the same sentence on every OTHER seat's board ("All other creatures get -1/-1")
@@ -6048,18 +6055,18 @@ def drain_outboxes():
                     if it.get("opponents_only") and o in teammates(v.name):
                         continue
                     if o != v.name and o in VPS and not is_out(o):
-                        said_, _left = VPS[o].run_effects(None, it["sentence"])
+                        said_, _left = VPS[o].run_for(it.get("source") or v.name, it["sentence"])
                         for x in said_:
-                            emit("say", speaker=o, text=f"{it.get('source') or v.name}: {x}", action="trigger", auto=True)
+                            emit("say", speaker=o, text=_headed(it.get("source") or v.name, x), action="trigger", auto=True)
                     elif o != v.name and not is_out(o):
                         emit("attention", kind="effect", addressee=o, text=f"{it.get('source') or v.name}: {it['sentence']}. That's yours to do.")
             elif k == "player-run":                    # sentences one named player carries out ("Target player draws two cards, then discards two")
                 o = it["player"]
                 if o in VPS and not is_out(o):
                     for sent_ in it["sentences"]:
-                        said_, _left = VPS[o].run_effects(None, sent_)
+                        said_, _left = VPS[o].run_for(it.get("source") or v.name, sent_)
                         for x in said_:
-                            emit("say", speaker=o, text=f"{it.get('source') or v.name}: {x}", action="trigger", auto=True)
+                            emit("say", speaker=o, text=_headed(it.get("source") or v.name, x), action="trigger", auto=True)
                 else:
                     emit("attention", kind="effect", addressee=o, text=f"{it.get('source') or v.name}: {'; '.join(it['sentences'])}. That's yours to do.")
             elif k == "cast":                          # a spell was cast: public, with its mana value (R4)
@@ -6072,6 +6079,11 @@ def drain_outboxes():
                 emit("attention", kind="effect", addressee=it["seat"], text=it["text"])
             elif k == "say":
                 emit("say", speaker=v.name, text=it["text"], action="effect", auto=True)
+
+
+def _headed(source: str, line: str) -> str:
+    """"Card: line", once (a seat's own line may already start with the card's name)."""
+    return line if line.startswith(f"{source}: ") else f"{source}: {line}"
 
 
 def reveal_hand(v, it):

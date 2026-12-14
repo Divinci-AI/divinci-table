@@ -1135,7 +1135,20 @@ class VirtualPlayer:
 
     def creatures(self): return [p for p in self.battlefield if p.is_("Creature")]
 
-    def enchantments(self): return [p for p in self.battlefield if p.is_("Enchantment")]
+    def enchantments(self): return [p for p in self.battlefield if p.is_("Enchantment") and controller(self, p) is self]
+
+    def controlled(self) -> list:
+        """[(the seat whose board it lies on, permanent)] for everything this seat controls, its Auras on others' permanents included."""
+        return [(o, p) for o in [self, *self.opponent_seats()] for p in o.battlefield if controller(o, p) is self]
+
+    def run_for(self, source: str, sentence: str) -> tuple[list[str], list[str]]:
+        """run_effects for another seat's card ("each opponent sacrifices…"): its prompt and lines carry that card's name."""
+        keep = self.__dict__.get("spell_name")
+        self.__dict__["spell_name"] = source
+        try:
+            return self.run_effects(None, sentence)
+        finally:
+            self.__dict__["spell_name"] = keep
 
     def stats(self, p: Perm) -> tuple[int, int]:
         """Current power/toughness with counters, Auras and Roles attached to it."""
@@ -1800,7 +1813,7 @@ class VirtualPlayer:
             rest = sents[i + 1:]
             if rest and not probing() and any(b > a for a, b in zip(before, self._waiting())):
                 self.__dict__.setdefault("deferred", []).append({"src": src, "sentences": rest, "aim": aim, "label": label,
-                                                                 "who": src.name if src is not None else "That"})
+                                                                 "who": src.name if src is not None else self.__dict__.get("spell_name") or "That"})
                 break
         return said, left
 
@@ -1809,7 +1822,13 @@ class VirtualPlayer:
         said = []
         while self.__dict__.get("deferred") and not any(self._waiting()):
             d = self.__dict__["deferred"].pop(0)
-            done, left = self._run_list(d["src"], d["sentences"], d["aim"], d["label"])
+            keep = self.__dict__.get("spell_name")
+            if d["src"] is None and d["who"] != "That":
+                self.__dict__["spell_name"] = d["who"]
+            try:
+                done, left = self._run_list(d["src"], d["sentences"], d["aim"], d["label"])
+            finally:
+                self.__dict__["spell_name"] = keep
             said += done
             self.todo += [f"{d['who']}: {x}" for x in left]
         return said
@@ -2579,6 +2598,7 @@ class VirtualPlayer:
         for a in carried:
             owner.battlefield.remove(a)
             self.battlefield.append(a)
+            a.owner = None if (a.owner or owner) is self else (a.owner or owner)
         real_owner = p.owner or owner
         p.owner = None if real_owner is self else real_owner
         p.back_to = owner if until_eot else None
@@ -2599,6 +2619,7 @@ class VirtualPlayer:
             for a in [a for a in self.battlefield if a.attached_to == p.id and a.id != p.id]:
                 self.battlefield.remove(a)
                 back.battlefield.append(a)
+                a.owner = None if (a.owner or self) is back else (a.owner or self)
             p.owner = None if (p.owner is None or p.owner is back) else p.owner
             p.sick = True
             p.attacked_turn = 0
@@ -2744,12 +2765,12 @@ class VirtualPlayer:
         if kind == "sacrifice":
             p, o = a["perm"], a["owner"]
             name = o.shown(p)
-            o.move(f"#{p.id}", "graveyard", cause="sacrifice")
+            o.move(f"#{p.id}", "graveyard", cause="sacrifice")     # (o: the board it lies on; the sacrifice is this seat's)
             said = [f"I sacrifice {name}."]
             if " ||then|| " in text:
-                more, left = o.run_effects(src, text.split(" ||then|| ", 1)[1])
+                more, left = self.run_effects(src, text.split(" ||then|| ", 1)[1])
                 said += more
-                o.todo += [f"{who}: {x}" for x in left]
+                self.todo += [f"{who}: {x}" for x in left]
             return said
         if kind == "exile-held":
             p, o = a["perm"], a["owner"]
@@ -2935,12 +2956,12 @@ class VirtualPlayer:
                 self.todo += [f"{who}: {x}" for x in left]
             return said
         slot = card_slots({"name": "x", "types": ["Instant"]}, t.split(" ||then|| ")[0])[0]
-        fit = [p for p in self.battlefield if any(p.is_(k) for k in slot["kinds"]) and (not slot.get("token_only") or p.token) and (not slot.get("nontoken") or not p.token)]
+        fit = [(o, p) for o, p in self.controlled() if any(p.is_(k) for k in slot["kinds"]) and (not slot.get("token_only") or p.token) and (not slot.get("nontoken") or not p.token)]
         if not fit or slot.get("optional"):
             return [f"{who}: I sacrifice nothing."]
-        vic = min(fit, key=lambda q: self.stats(q)[0] if q.is_("Creature") else 0)
-        name = self.shown(vic)
-        self.move(f"#{vic.id}", "graveyard")
+        holder, vic = min(fit, key=lambda x: x[0].stats(x[1])[0] if x[1].is_("Creature") else 0)
+        name = holder.shown(vic)
+        holder.move(f"#{vic.id}", "graveyard", cause="sacrifice")
         said = [f"{who}: I sacrifice {name}."]
         if " ||then|| " in t:
             more, left = self.run_effects(src, t.split(" ||then|| ", 1)[1])
@@ -3384,9 +3405,10 @@ class VirtualPlayer:
         creature getting the bonus. The other players' permanents come from what's been announced."""
         e = each.lower()
         auras = [x for x in self.battlefield if self.is_aura(x)]
+        mine = [x for x in auras if controller(self, x) is self]
         hostile = [x for x in self.on_their_cards if not x.endswith("(exiled)")]   # ours, on their cards
         if e.startswith("other enchantment on the battlefield"):
-            return (len([x for x in self.enchantments() if x is not src]) + len(hostile)
+            return (len([x for x in self.battlefield if x.is_("Enchantment") and x is not src]) + len(hostile)
                     + len(self.opponents_cards("Enchantment")))
         if e.startswith("enchantment you control"):
             return len(self.enchantments()) + len(hostile)
@@ -3396,11 +3418,11 @@ class VirtualPlayer:
             return len([x for x in auras if x.attached_to == target.id])
         if e.startswith("aura you control that's attached to a creature"):
             ids = {c.id for c in self.creatures()}
-            return len([x for x in auras if x.attached_to in ids]) + len(hostile)
+            return len([x for x in mine if x.attached_to in ids]) + len(hostile)
         if e.startswith("aura on the battlefield"):
             return len(auras) + len(hostile) + len(self.opponents_cards("Aura"))
         if e.startswith("aura you control"):
-            return len(auras) + len(hostile)
+            return len(mine) + len(hostile)
         if e.startswith("creature you control"):
             return len(self.creatures())
         if e.startswith("card in its controller's hand") or e.startswith("card in your hand"):
@@ -4001,7 +4023,14 @@ class VirtualPlayer:
                     self.graveyard.append(c)
                     return said + triggered + [f"{c['name']} can't enchant anything (what it named is not a creature on any battlefield): "
                                                f"it fizzles to the graveyard."]
-                self.on_their_cards.append(f"{c['name']} on {target}")
+                # a real permanent on that creature's board, still this seat's (`owner`): it can be sacrificed or destroyed, and it
+                # goes to this seat's graveyard when either leaves. The line in on_their_cards is this seat's public record of it.
+                holder = self.target_owner(their_)
+                p.attached_to = their_.id
+                holder.battlefield.append(p)
+                if holder is not self:
+                    p.owner = self
+                    self.on_their_cards.append(f"{c['name']} on {target}")
                 # still an Aura it controls entering: Tanglespan, constellation (not Siona: not its creature)
                 return said + triggered + [f"It enchants {target}.", _short_text(c)] + self.on_enchantment_enters(p)
             if "Aura" in (c.get("subtypes") or []):
@@ -4493,6 +4522,12 @@ class VirtualPlayer:
     def private_hand(self):
         """Names the table must not hear from the AI: its hand, and its face-down permanents."""
         return [c["name"] for c in self.hand] + [p.name for p in self.battlefield if p.face_down]
+
+
+def controller(holder, p: Perm):
+    """The seat that controls p, which lies on `holder`'s board. An Aura (or a carried attachment) on another seat's permanent stays its
+    caster's: it lies on the enchanted permanent's board with `owner` pointing back. Everything else is the board's."""
+    return p.owner if p.attached_to is not None and p.owner is not None else holder
 
 
 def any_board_aura_kinds(c) -> tuple[str, ...] | None:
@@ -5194,6 +5229,12 @@ def _manual(cls):
                 said.append(f"Lifelink: I gain {n}.")
         return said, life
 
+    def forget_on_their_cards(self, card: dict):
+        """A hostile Aura of this seat's has left the other board: its line in on_their_cards goes."""
+        line = next((x for x in self.on_their_cards if x.startswith(f"{card['name']} on ")), None) if is_hostile_aura(card) else None
+        if line is not None:
+            self.on_their_cards.remove(line)
+
     def move(self, ref, to, where=None, destroy=False, cause=None):
         """Your permanent leaves the battlefield: to graveyard / exile / hand / library. Attached Auras and Roles
         fall off; tokens cease to exist; your commander goes to the command zone. `to="library"` takes `where`:
@@ -5226,6 +5267,7 @@ def _manual(cls):
             own, xc = (x.owner or self), (x.orig_card or x.card)   # (an assimilated creature: its owner's zones, and the card as printed)
             dest = to if x is p else "graveyard"                   # only what was moved goes there: an Aura that was on it goes to the graveyard
             if own is not self and not probing():
+                own.forget_on_their_cards(xc)
                 if own.commander is not None and xc["name"] == own.commander["name"]:
                     own.cmdr_in_zone = True                # a stolen commander that leaves: back to its OWNER's command zone
                     self.note_other(own, f"{xc['name']} (your commander) left the battlefield: it is in your command zone.")
@@ -5508,6 +5550,8 @@ def _manual(cls):
             self.battlefield.remove(a)
             if not a.token:
                 (a.owner or self).graveyard.append(a.orig_card or a.card)
+                if a.owner is not None:
+                    a.owner.forget_on_their_cards(a.orig_card or a.card)
         self.battlefield.remove(p)
         self.release_exiled(p)                             # (it left the battlefield: what it held in exile is back before it returns)
         if p.token:
@@ -5666,7 +5710,7 @@ def _manual(cls):
                 pass
             elif re.fullmatch(r"Sacrifice (?:(another)|a|an|one) ([A-Za-z'-]+(?: or [A-Za-z'-]+)?)", c, re.I):
                 mm_ = re.fullmatch(r"Sacrifice (?:(another)|a|an|one) ([A-Za-z'-]+(?: or [A-Za-z'-]+)?)", c, re.I)
-                if not [q for q in self.battlefield if _sacrifice_fits(q, mm_.group(2)) and not (mm_.group(1) and q is p)]:
+                if not [q for q in self.battlefield if _sacrifice_fits(q, mm_.group(2)) and controller(self, q) is self and not (mm_.group(1) and q is p)]:
                     return f"you have no {'other ' if mm_.group(1) else ''}{mm_.group(2)} to sacrifice"
             elif re.fullmatch(r"Tap (an|one|two|three|four|five|six|seven) untapped ([\w /]+?) you control", c, re.I):
                 mm_ = re.fullmatch(r"Tap (an|one|two|three|four|five|six|seven) untapped ([\w /]+?) you control", c, re.I)
@@ -6003,7 +6047,7 @@ def _manual(cls):
             another, what = sac_req
             art = "an" if what[0].lower() in "aeiou" else "a"
             a_ = "another" if another else art
-            fits = [p_ for p_ in self.battlefield if _sacrifice_fits(p_, what) and not (another and p_ is src)]
+            fits = [p_ for p_ in self.battlefield if _sacrifice_fits(p_, what) and controller(self, p_) is self and not (another and p_ is src)]
             if not sac_ref:
                 raise IllegalAction(f"{src.name}'s cost sacrifices {a_} {what}: say which with --sac REF ("
                                     + (", ".join(f"#{p_.id} {self.shown(p_)}" for p_ in fits) or f"you have no {what} to sacrifice")
@@ -6011,7 +6055,7 @@ def _manual(cls):
             victim = self.perm(str(sac_ref))               # yours: a permanent on someone else's battlefield is "not on your battlefield"
             if another and victim is src:
                 raise IllegalAction(f"{src.name} says ANOTHER {what}: it can't sacrifice itself for this")
-            if not _sacrifice_fits(victim, what):
+            if not _sacrifice_fits(victim, what) or controller(self, victim) is not self:
                 raise IllegalAction(f"#{victim.id} {self.shown(victim)} is not {art} {what}: "
                                     + (f"you can sacrifice {', '.join(f'#{p_.id} {self.shown(p_)}' for p_ in fits)}" if fits
                                        else f"you have no {what} to sacrifice") + ". Nothing was paid")
@@ -6190,7 +6234,7 @@ def _manual(cls):
         return said + run()
 
     for f in (mana_words, ability_why_not, zone_abilities, activate_zone, hand_card, hand_or_exile, top_sources, top_cast_card, top_castable, perm, ability_list, abilities, clear_until_eot, station, equip, landcycle, own_death, creature_died, tapped_triggers, begin_combat, end_step, activate, begin_turn, upkeep, manual_land, manual_cast, manual_attack, attack_refusal, attack_report, attack_triggers,
-              combat_damage, move, release_exiled, search_library, make_token, make_tokens, discard, mill, peek, topdeck, take_from_top, manual, host_temp, bottom,
+              combat_damage, forget_on_their_cards, move, release_exiled, search_library, make_token, make_tokens, discard, mill, peek, topdeck, take_from_top, manual, host_temp, bottom,
               shuffle_library, mulligan, put, blink, cast_face_down, manifest, turn_up):
         setattr(cls, f.__name__, f)
     return cls
