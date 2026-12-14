@@ -195,8 +195,6 @@ def classify_line(card: dict, line: str, lines: list[str], i: int) -> tuple[str,
             return ("enters: Equipment token, attached", "handled")
         if re.search(r"search your library for any number of cards named", clause):
             return ("enters: fetch copies", "handled")
-        if re.search(r"destroy target tapped", clause):
-            return ("enters: destroy (picker)", "announced")
         if re.search(r"search your library for", clause) and player.effect_shape(clause) and player.effect_shape(clause)[0] == "tutor":
             return ("enters: search", "handled")
         if "or attacks" in l_:
