@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -290,7 +291,7 @@ def bot_seat():
 
 
 def timeout():
-    t = Table(env={"TABLE_MULLIGAN_SECS": "2"})
+    t = Table(env={"TABLE_MULLIGAN_SECS": "2", "TABLE_MULLIGAN_ABSENT_SECS": "3"})
     try:
         t.claim()
         t.press_start()
@@ -300,11 +301,52 @@ def timeout():
         evs = evs.get("events") if isinstance(evs, dict) else evs
         says = [e.get("text") for e in evs if e.get("type") == "say"]
         check(ph.get("player") == "Claude", "seats that never answer don't hold the start: after the time limit the table keeps for them", ph.get("player"))
-        check(any(s.startswith("Michael keeps six. (no answer") for s in says) and any(s.startswith("Claude keeps seven. (no answer") for s in says),
+        check(any(s.startswith("Michael keeps six. (no answer") for s in says) and any(s.startswith("Claude keeps seven. (never connected in 3 s") for s in says),
               "…keeping what they hold (no further mulligan), and the log says the table did it", says)
         check(len(t.state("Michael")["hand"]) == 6, "the seat that had mulliganed once keeps six: the rule chose its bottom card", len(t.state("Michael")["hand"]))
     finally:
         t.stop()
+
+
+def late_player():
+    """The bug of 2026-12-13: the remote player's link came up after the answer time had run out, and the table had kept for him."""
+    t = Table(env={"TABLE_MULLIGAN_SECS": "2", "TABLE_MULLIGAN_ABSENT_SECS": "60"})
+    try:
+        t.claim()
+        t.press_start()
+        t.seat("Michael", "keep")                                    # the player at the laptop answers at once
+        t.call("GET", "/api/brain/state?seat=Claude")               # the host's token looking is not the player being asked
+        time.sleep(4.5)                                              # well past the answer time, Claude's page not up yet
+        ph = t.phase()
+        check(ph.get("player") is None and (ph.get("mulligan") or {}).get("waiting") == ["Claude"],
+              "a seat that has not read the question is not answered for after the answer time", ph.get("mulligan"))
+        m = t.state("Claude").get("mulligan") or {}
+        check(m.get("open") and not m.get("kept") and m.get("can_mulligan"), "arriving late, it is still asked: keep or mulligan", m)
+        left = (t.phase().get("mulligan") or {}).get("seconds_left")
+        check(left is not None and 0 < left <= 2, "its own clock starts when it first reads the question", left)
+        ph = t.until(lambda p: p.get("player") is not None, secs=12)
+        says = [e.get("text") for e in t.events() if e.get("type") == "say"]
+        check(ph.get("player") == "Claude" and any(s.startswith("Claude keeps seven. (no answer in 2 s") for s in says),
+              "…and after that time the table keeps for it", says)
+    finally:
+        t.stop()
+
+
+def page_reloads_on_open():
+    """The hand page must fetch its state again when the opening-hand step opens: at that point there is no turn, so no "phase" or "say" event."""
+    node = shutil.which("node")
+    if not node:
+        print("  (skipped: no node)")
+        return
+    src = (HERE / "hand.html").read_text()
+    body = src[src.index("async function poll() {"):]
+    body = body[:body.index("\n}\n") + 3]
+    events = [{"type": "highroll", "by": "Michael"}, {"type": "mulligan", "kind": "open"},
+              {"type": "attention", "kind": "mulligan", "addressee": "Sam", "text": "keep it, or mulligan"}]
+    js = ("let since=1,alert=null,loads=0;const me=()=>'Sam',draw=()=>{},logLine=()=>{},load=()=>{loads++},setTimeout=()=>{},esc=x=>x,mateOnSharedTurn=()=>false;"
+          f"const fetch=async()=>({{json:async()=>({{events:{json.dumps(events)},last:4}})}});" + body + "poll().then(()=>console.log(loads));")
+    out = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=30)
+    check(out.stdout.strip() == "1", "a page already open loads the opening hand when the step opens", (out.stdout, out.stderr[-300:]))
 
 
 def off_by_default_in_tests():
@@ -328,6 +370,8 @@ if __name__ == "__main__":
     section("one seat mulligans twice; nothing leaks; a restart mid-step", twice_and_leak)
     section("an engine seat decides by the rule", bot_seat)
     section("a seat that never answers", timeout)
+    section("a player whose page comes up late is still asked", late_player)
+    section("the hand page, already open when the step opens", page_reloads_on_open)
     section("off where the tests skip the ceremony", off_by_default_in_tests)
     print(("\nFAILED: " + "; ".join(R.FAILS)) if R.FAILS else "\nall good", flush=True)
     sys.exit(1 if R.FAILS else 0)

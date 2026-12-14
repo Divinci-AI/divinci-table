@@ -1199,6 +1199,7 @@ def restore(path: str):
                                   "done": d["PHASE"].get("player") is not None})                # already under way never opens it
     if MULL["on"]:
         MULL["since"] = time.time()                   # the clock starts again with the table
+        MULL["seen"] = {}                             # …and each seat's own, when it reads the question again
     FIRSTPICK.update(d.get("FIRSTPICK") or {})        # a host-set first player (and a play/draw question) survives a restart
     if FIRSTPICK.get("asked") and FIRSTPICK.get("choice") is None:
         FIRSTPICK["asked_at"] = time.time()           # (the chooser's clock starts again with the table, as the mulligan's does)
@@ -3372,8 +3373,23 @@ def checkin_required() -> bool:
 # Keep or Mulligan (London: a new seven each time, then one card on the bottom per mulligan taken when it keeps). The first turn begins when
 # every seat has kept. People (pilot seats) answer from their hand page; an engine seat decides by the suggestion's rule at once; a pilot seat
 # that never answers (a bot with a key that doesn't know the step) is decided by the same rule after TABLE_MULLIGAN_SECS, so the start can't hang.
-MULL: dict = {"on": False, "done": False, "first": None, "since": 0.0}
+# That clock is each seat's own, and starts when the seat has first READ the question with its own key (MULL["seen"]): a remote player whose link
+# is not up yet has not been asked, and must not be answered for. A seat that never turns up at all is kept for after TABLE_MULLIGAN_ABSENT_SECS.
+MULL: dict = {"on": False, "done": False, "first": None, "since": 0.0, "seen": {}}
 MULL_SECS = float(os.environ.get("TABLE_MULLIGAN_SECS") or 180.0)      # 0: wait for a person for ever
+MULL_ABSENT_SECS = float(os.environ.get("TABLE_MULLIGAN_ABSENT_SECS") or max(900.0, MULL_SECS))
+
+
+def mull_seen(n: str):
+    """Seat `n` has just read its own view while the step is open: its answer clock starts (once)."""
+    if MULL["on"] and n in VPS:
+        MULL.setdefault("seen", {}).setdefault(n, time.time())
+
+
+def mull_deadline(n: str) -> float:
+    """When the table answers for seat `n` (only meaningful with MULL_SECS set)."""
+    seen = (MULL.get("seen") or {}).get(n)
+    return seen + MULL_SECS if seen else MULL["since"] + MULL_ABSENT_SECS
 
 
 def mull_enabled() -> bool:
@@ -3396,7 +3412,8 @@ def mull_public() -> dict:
     """What everyone may know: who has kept, and at how many cards. Never a card."""
     return {"on": bool(MULL["on"]), "first": MULL.get("first"), "waiting": mull_waiting() if MULL["on"] else [],
             "taken": {n: int(VPS[n].__dict__.get("mull_n", 0)) for n in mull_seats()} if MULL["on"] else {},
-            **({"seconds_left": round(max(0.0, MULL["since"] + MULL_SECS - time.time()), 1)} if MULL["on"] and MULL_SECS else {})}
+            **({"seconds_left": round(max(0.0, min(map(mull_deadline, mull_waiting())) - time.time()), 1)}
+               if MULL["on"] and MULL_SECS and mull_waiting() else {})}
 
 
 def mull_private(sn: str) -> dict | None:
@@ -3426,7 +3443,7 @@ def mull_gate(first: str) -> bool:
             if any(v.turn or v.battlefield for v in VPS.values()):     # a game somebody already set up by hand: not an opening hand any more
                 MULL["done"] = True
                 return False
-            MULL.update(on=True, first=first, since=time.time())
+            MULL.update(on=True, first=first, since=time.time(), seen={})
             for n in mull_seats():
                 VPS[n].__dict__.update(mull_n=0, mull_kept=False)
             emit("mulligan", kind="open", first=first, seats=mull_seats(),
@@ -3466,7 +3483,8 @@ def firstpick_tick():
 
 
 def mull_loop():
-    """A seat that hasn't answered in MULL_SECS is decided by the rule, and the log says the table did it. (Also the play/draw clock.)"""
+    """A seat that hasn't answered by its deadline (mull_deadline) is decided by the rule, and the log says the table did it. (Also the
+    play/draw clock.)"""
     while True:
         time.sleep(1.0)
         try:
@@ -3474,12 +3492,13 @@ def mull_loop():
         except Exception as e:                              # noqa: BLE001 — never let the loop die
             print(f"firstpick_tick: {e}", file=sys.stderr, flush=True)
         try:
-            if not MULL["on"] or not MULL_SECS or HOLD.get("on") or time.time() - MULL["since"] < MULL_SECS:
+            if not MULL["on"] or not MULL_SECS or HOLD.get("on"):
                 continue
             with VP_LOCK:
-                late = mull_waiting()
+                late = [n for n in mull_waiting() if time.time() >= mull_deadline(n)]
                 for n in late:
-                    mull_say(n, VPS[n].mull_by_rule(floor=7 - int(VPS[n].__dict__.get("mull_n", 0))), auto=f"no answer in {MULL_SECS:g} s: the table kept for them")
+                    why = (f"no answer in {MULL_SECS:g} s" if n in (MULL.get("seen") or {}) else f"never connected in {MULL_ABSENT_SECS:g} s")
+                    mull_say(n, VPS[n].mull_by_rule(floor=7 - int(VPS[n].__dict__.get("mull_n", 0))), auto=f"{why}: the table kept for them")
             if late:
                 snapshot()
                 mull_check_done()
@@ -7114,6 +7133,8 @@ class H(BaseHTTPRequestHandler):
             if sn is None:
                 return self._send(404, {"error": f"no seat by that name (seats: {list(VPS)})"})
             with VP_LOCK:
+                if self._pilot_ok(sn):
+                    mull_seen(sn)                              # its own key read the question: its mulligan clock runs
                 return self._send(200, legal_actions(sn))
         if self.path.split("?")[0] == "/api/brain/state":
             sn = self._seat_q()
@@ -7134,6 +7155,8 @@ class H(BaseHTTPRequestHandler):
                 mv_ = mull_private(sn)
                 if mv_:
                     v["mulligan"] = mv_                    # PRIVATE to this seat: its own opening-hand step (its hand is in this same answer)
+                    if self._pilot_ok(sn):
+                        mull_seen(sn)                      # …and its clock runs from the first time its own key read it
                 v["incoming"] = combat_incoming(sn)        # who is attacking this seat, with the table's own power numbers
                 v["opponents"] = {n: {**o.public(), "lands_list": [p.name for p in o.battlefield if p.is_("Land") and not p.face_down],
                                       "tapped_lands": sum(1 for p in o.battlefield if p.is_("Land") and not p.face_down and p.tapped),
@@ -9118,6 +9141,7 @@ class H(BaseHTTPRequestHandler):
                     if not MULL["on"]:
                         raise IllegalAction("mulligans are only in the opening-hand step, before the first turn")
                     size_ = VPS[VP.name].mull_again()
+                    mull_seen(VP.name)                     # (a seat that answers is there, whether or not it read its state first)
                     said = [f"{VP.name} mulligans to {size_}."]
                     private["mulligan"] = True
                 elif action == "mulligan":                 # before the game: hand back, shuffle, seven new

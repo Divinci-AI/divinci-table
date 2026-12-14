@@ -2019,7 +2019,7 @@ async function poll() {
       }
       if (e.type === "say" && e.text && !own) logLine(`${e.speaker || ""}: ${e.text}`);
       if (e.type === "table-note" && e.text) logLine(`📝 ${e.seat || ""}: ${e.text}`);
-      if (["say", "life", "hand", "board3d", "phase"].includes(e.type)) needLoad = true;   // a step change can untap or draw
+      if (["say", "life", "hand", "board3d", "phase", "mulligan"].includes(e.type)) needLoad = true;   // a step change can untap or draw; opening hands open with no step yet
     }
     since = r.last;
     if (needLoad) load();                                   // once per poll, however many events came in
