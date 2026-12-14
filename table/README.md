@@ -94,9 +94,13 @@ The table has no stack: a spell normally resolves the moment it is cast. It wait
 counterspell it can cast at it, or the spell targets an opposing seat (or one of its permanents) and that seat can cast something at
 instant speed (an instant or a flash card it can pay for, with something legal to aim at). Only that seat is asked, on its hand page: cast
 the response, or "Pass: let it resolve". The response resolves first (it is not held in turn), then the waiting spell checks its targets
-again and fizzles if none is still legal. The wait is bounded by `TABLE_RESPOND_SECS` (20 s), with step timeouts on or off; the host can end
-it early with `table/tablectl.py release`. `TABLE_RESPOND=off` turns the windows off. Not held: activated abilities, and targets chosen
+again and fizzles if none is still legal. The wait is bounded, with step timeouts on or off: 180 s for a person
+(`TABLE_RESPOND_HUMAN_SECS`), 20 s for a seat the autopilot or a model plays (`TABLE_RESPOND_SECS`; set alone, it applies to both). The host
+can end it early with `table/tablectl.py release`. `TABLE_RESPOND=off` turns the windows off. Not held: activated abilities, and targets chosen
 after a permanent has already entered.
+
+A card the table failed to bring back from a graveyard: the host runs `table/tablectl.py --seat NAME return "Card"` (its enters
+triggers run and it is said in the log; Auras are refused).
 
 ## The check-in declares each commander and deck list
 

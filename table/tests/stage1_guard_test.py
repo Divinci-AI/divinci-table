@@ -338,7 +338,7 @@ def item4():
                 S.host_brain(seat, "draw", n=1)
         lands, flands = plain("Claude"), plain("Fusion")
         check("(both pilots hold a land to work with)", bool(lands) and bool(flands), (lands, flands))
-        c1, d1 = S.brain("Claude", "land", name=lands[0])
+        c1, d1 = S.host_brain("Claude", "land", name=lands[0])    # set-up at the untap step: a pilot's own key plays a land only in its main phase
         c2, d2 = S.host_brain("Fusion", "land", name=flands[0])   # out of turn a pilot may not play a land; the host's token may
         cl, fl = perm_of(S, "Claude", lands[0]), perm_of(S, "Fusion", flands[0])
         check("(both lands were played onto the battlefield)", bool(cl) and bool(fl), (c1, str(d1)[:120], c2, str(d2)[:120]))

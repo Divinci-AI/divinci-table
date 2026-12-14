@@ -676,17 +676,6 @@ function etbModeButtons(p) {
              : `<button disabled title="the table can't do this one yet: do it by hand and say it">${esc(md)} (by hand)</button>`; }).join("") +
     `<button data-etbmskip="${p.id}" title="hide this">Done</button>`;
 }
-function showEffPanel(eff, src, r) {
-  const d = { eff, src };
-  const pv = (r.private && r.private.top) || r.top;                       // the table nests what only you may see under "private"
-  const top = (Array.isArray(pv) ? pv[0] : pv) || "";
-  const art = top && window.CardArt ? CardArt.img(top, "") : "";
-  $("effpanel").innerHTML = `<div class="panel"><h2>${d.eff === "scry" ? "Scry 1" : "Surveil 1"}</h2><div class="card">${art}
-    <b>${top ? esc(top) : "your top card"}</b> <span class="t">is on top of your library (only you can see this).</span>
-    <div style="margin-top:8px"><button data-effput="top" data-effk="${d.eff}" data-effsrc="${d.src}">Keep it on top</button>
-    <button class="gold" data-effput="${d.eff === "scry" ? "bottom" : "graveyard"}" data-effk="${d.eff}" data-effsrc="${d.src}">${d.eff === "scry" ? "Put it on the bottom" : "Put it into the graveyard"}</button></div></div></div>`;
-  return;
-}
 function etbButtons(p) {
   const k = etbKind(p); if (!k) return etbModeButtons(p);
   const rows = [];
@@ -1589,7 +1578,7 @@ document.body.addEventListener("click", async e => {
   if (d.survdone !== undefined) {
     const L = lookNow(), cards = L.cards, gone = survOrder.filter(k => survBin.has(k)).map(k => cards[k]), kept = survOrder.filter(k => !survBin.has(k)).map(k => cards[k]);
     const r = await act(L.kind, { [L.kind === "scry" ? "bottom" : "graveyard"]: gone, top_order: kept });
-    if (r) { survBin = new Set(); survSig = ""; $("effpanel").innerHTML = ""; draw(); } return;
+    if (r) { survBin = new Set(); survSig = ""; $("effpanel").innerHTML = ""; delete $("effpanel").dataset.surv; draw(); } return;
   }
   if (d.abil !== undefined) {
     const sel = document.querySelector(`[data-atgt="${d.abil}-${d.idx}"]`), tv = sel ? sel.value : "";
@@ -1610,8 +1599,7 @@ document.body.addEventListener("click", async e => {
     if (a.act === "life") r = await act("life", { delta: a.n, text: `${p.name} enters: I gain ${a.n} life.` });
     else if (a.act === "draw") r = await act("effect", { kind: "draw", source: "#" + p.id, n: a.n });
     else { $("matpop").style.display = "none"; ETB_DONE.add(`${S.seat}|${p.id}`); try { localStorage.setItem("etbdone", JSON.stringify([...ETB_DONE])); } catch {}
-      $("err").textContent = a.n > 1 ? `${a.act} ${a.n}: choose for the top card, then use ${a.act === "scry" ? "Scry" : "Surveil"} 1 on ${p.name} for the next one (${a.n} in all).` : "";
-      const rr = await act("effect", { kind: a.act, source: "#" + p.id, put: "top" }); if (rr) showEffPanel(a.act, p.id, rr); return; }
+      await act("effect", { kind: a.act, source: "#" + p.id, n: a.n }); draw(); return; }
     if (r) { ETB_DONE.add(`${S.seat}|${p.id}`); try { localStorage.setItem("etbdone", JSON.stringify([...ETB_DONE])); } catch {} $("matpop").style.display = "none"; matSig = ""; draw(); }
     return;
   }
@@ -1678,14 +1666,9 @@ document.body.addEventListener("click", async e => {
   if (d.fd !== undefined) return act("cast", { name: h[+d.fd].name, face_down: true });
   if (d.cmd !== undefined) return act("cast", { name: "commander", commander: true });
   if (d.up !== undefined) return act("turn-up", { ref: "#" + d.up });
-  if (d.eff !== undefined) {                              // surveil / scry 1: look at the top card (only you see it), then choose
-    const r = await act("effect", { kind: d.eff, source: "#" + d.src, put: "top" }); if (!r) return;
-    showEffPanel(d.eff, d.src, r); return;
-  }
-  if (d.effput !== undefined) {
-    effMarkUsed(d.effsrc); draw();
-    if (d.effput !== "top") await act("effect", { kind: d.effk, source: "#" + d.effsrc, put: d.effput });
-    $("effpanel").innerHTML = ""; return;
+  if (d.eff !== undefined) {                              // surveil / scry: the table parks the look and drawSurveil asks (only you see it)
+    const r = await act("effect", { kind: d.eff, source: "#" + d.src }); if (r) { effMarkUsed(d.src); draw(); }
+    return;
   }
   if (d.tap !== undefined) { const p = S.permanents.find(x => x.id == d.tap); if (!p || tapBlockedByChoice(p)) return;
     const did = p.tapped ? "untap" : "tap", r = await act(did, { ref: "#" + d.tap, announce: true }); if (r) { $("matpop").style.display = "none"; offerUndo(p, did); } else if (did === "untap") untapRefused(p); return r; }

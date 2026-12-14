@@ -1122,7 +1122,7 @@ def board3d() -> dict:
                 else:
                     perms.append(_card_view(p.name, id=p.id, tapped=p.tapped, token=p.token, counters=p.counters, charge=p.charge,
                                             attached_to=p.attached_to, role=p.role, pt=pt, stun=p.stun, damage=p.damage, lore=p.lore, quest=p.quest, promo=getattr(p, "promo", 0),
-                                            keywords=v.kws(p, my_turn=PHASE.get("player") == n), sick=p.sick and p.is_("Creature"),
+                                            keywords=v.kws(p, my_turn=PHASE.get("player") == n), sick=p.sick and p.is_("Creature") and "Haste" not in v.kws(p, my_turn=True),
                                             attached_names=[v.shown(a) for a in v.battlefield if a.attached_to == p.id],
                                             by_hand=_by_hand_public(p.card), text=p.card.get("text") or "",
                                             equipment=p.card.get("subtypes") and "Equipment" in p.card["subtypes"] or False,
@@ -3932,7 +3932,7 @@ def rewind_mark(ev: dict):
 # corrections it undid so they can be made again. Re-applying them automatically is not safe: the permanent a correction named may not exist at
 # the point the table goes back to (it entered later), and a counter added twice is worse than one missing and named.
 HOST_FIX_ACTIONS = frozenset({"counter", "grant", "token", "manual", "animate", "role", "life", "take", "cant-block", "put", "blink", "draw",
-                              "search", "discard", "mill", "to-library", "graveyard-out"})
+                              "search", "discard", "mill", "to-library", "graveyard-out", "return"})
 # The note a refused BACK shows (its 409 body, to whoever pressed BACK) and a forced one logs is PUBLIC. An action that touched a hidden zone, or was
 # made quietly, is named by a neutral label ("take from Sam's hand", "counter on #12"), never by its own words: those can name a card in a hand
 # or a library ("I take Mugato from Sam's hand").
@@ -4051,7 +4051,12 @@ def rewind_to(t: dict, by: str) -> tuple[int, dict]:
     if fixes_:
         what += "; and the host's correction" + ("s" if len(fixes_) > 1 else "") + ", to be made again: " + "; ".join(f"{f['seat']}: {f['text'][:60]}" for f in fixes_)
     emit("phase", player=PHASE["player"], step=STEPS[PHASE["step"]], index=PHASE["step"], by=by, back=True, rewound=True)
-    ev_ = emit("say", speaker="Table", text=f"Back to {PHASE['player']}, {STEPS[PHASE['step']]} (undoing: {what}).", action="back", auto=True, speech="")
+    text_ = f"Back to {PHASE['player']}, {STEPS[PHASE['step']]} (undoing: {what})."
+    # Back into the turn before: the seat BACK was pressed in has not untapped yet there, so its lands read as tapped again (live draft
+    # night, 2026-12-13: they looked stuck). Say which untap step undoes that.
+    if left_ != PHASE["player"] and left_ in VPS and any(p.tapped for p in VPS[left_].battlefield):
+        text_ += f" This is before {left_}'s untap step: {left_}'s tapped permanents show as they were then, and untap when {left_}'s turn starts again."
+    ev_ = emit("say", speaker="Table", text=text_, action="back", auto=True, speech="")
     VOID.append((t["ev"], ev_["id"]))
     LAST_BACK.update(to=t["ev"], ev=ev_["id"])
     for n in VPS:
@@ -5441,7 +5446,14 @@ def hit_someone(source_seat: str, who: str, n: int, source: str, verb: str = "de
 # something at instant speed right now (an instant or a flash card they can pay for, with something legal to aim it at). The response
 # resolves first; then the held spell checks its targets again (held_check). The host can end a window early: POST /api/held/release.
 HELD: dict = {"seat": None, "name": None, "waiting": set(), "until": 0.0, "id": 0, "why": []}
-RESPOND_SECS = float(os.environ.get("TABLE_RESPOND_SECS") or 20.0)
+RESPOND_SECS = float(os.environ.get("TABLE_RESPOND_SECS") or 20.0)                          # a seat a bot or a model plays
+# A person has to notice the question, read the card and tap mana: 20 s resolved a removal spell before the answer was cast (live draft
+# night, 2026-12-13). The wait still ends by itself (a person who has gone away), and the host can end it: POST /api/held/release.
+RESPOND_HUMAN_SECS = float(os.environ.get("TABLE_RESPOND_HUMAN_SECS") or os.environ.get("TABLE_RESPOND_SECS") or 180.0)
+
+
+def respond_secs(name: str) -> float:
+    return RESPOND_SECS if agent_seat(name) else RESPOND_HUMAN_SECS
 
 
 def counter_holders(caster: str, card: dict) -> list[str]:
@@ -5602,7 +5614,7 @@ def held_resolve(caster: str) -> tuple[list[str], bool]:
 
 def held_clear():
     """Forget the window (the id keeps counting, so an old timer can't act on a new one)."""
-    HELD.update(seat=None, name=None, waiting=set(), until=0.0, why=[], after={}, responded=set(), targets=[])
+    HELD.update(seat=None, name=None, waiting=set(), until=0.0, why=[], after={}, responded=set(), targets=[], due={}, floor=0.0)
 
 
 def held_drop():
@@ -5646,24 +5658,26 @@ def held_public() -> dict:
 def held_open(caster: str, card: dict, holders: list, after: dict, targets: list | None = None):
     """A pilot's spell is held for these seats' answer. `after`: what the cast route still owes once it resolves (the by-hand note, a wipe's attention)."""
     HELD.update(mv=float(card.get("manaValue") or 0))
-    HELD.update(seat=caster, name=card["name"], waiting=set(holders), until=time.time() + RESPOND_SECS, id=HELD["id"] + 1, after=after, responded=set(), targets=list(targets or []))
+    due = {n: time.time() + respond_secs(n) for n in holders}            # each seat's own deadline; the wait lasts to the latest of those still asked
+    HELD.update(seat=caster, name=card["name"], waiting=set(holders), until=max(due.values()), due=due, floor=0.0, id=HELD["id"] + 1, after=after, responded=set(), targets=list(targets or []))
+    secs = max(respond_secs(n) for n in holders)
     hid = HELD["id"]
     at = f" targeting {', '.join(targets)}" if targets else ""
     for n in holders:
-        emit("attention", kind="respond", addressee=n, by=caster, spell=card["name"], seconds=RESPOND_SECS, mv=float(card.get("manaValue") or 0),
+        emit("attention", kind="respond", addressee=n, by=caster, spell=card["name"], seconds=respond_secs(n), mv=float(card.get("manaValue") or 0),
              text=f"{caster} casts {card['name']}{at}. You may respond now (cast an instant or flash card), or Pass to let it resolve.")
-    emit("held", by=caster, spell=card["name"], waiting=held_audience(caster), seconds=RESPOND_SECS, targets=list(targets or []))
+    emit("held", by=caster, spell=card["name"], waiting=held_audience(caster), seconds=secs, targets=list(targets or []))
 
     def late():
         with VP_LOCK:
             if HELD["seat"] != caster or HELD["id"] != hid:
                 return
             left = HELD["until"] - time.time()
-            if left > 0.05:                             # the clock was set again (a response came in: its controller has time to answer it)
-                threading.Timer(left + 0.2, late).start()
+            if left > 0.05:                             # not yet (the clock moves: a response came in, or a longer wait's seat passed)
+                threading.Timer(min(left + 0.2, 1.0), late).start()
                 return
             held_progress(force=True)
-    threading.Timer(RESPOND_SECS + 0.2, late).start()
+    threading.Timer(min(secs + 0.2, 1.0), late).start()
 
 
 def held_progress(force: bool = False):
@@ -5762,6 +5776,8 @@ def held_gate(sn: str, act: str):
             return None
         if act == "pass" and sn in HELD["waiting"]:
             HELD["waiting"].discard(sn)
+            if HELD["waiting"]:                         # a person passed: a bot still asked keeps only its own, shorter time
+                HELD["until"] = max([HELD.get("floor", 0.0), *((HELD.get("due") or {}).get(n, 0.0) for n in HELD["waiting"])])
             emit("pass", by=sn, response=True, spell=HELD["name"], player=PHASE.get("player"), step=STEPS[PHASE["step"]])
             held_progress()
             snapshot()
@@ -7180,7 +7196,7 @@ class H(BaseHTTPRequestHandler):
                 v["opponents"] = {n: {**o.public(), "lands_list": [p.name for p in o.battlefield if p.is_("Land") and not p.face_down],
                                       "tapped_lands": sum(1 for p in o.battlefield if p.is_("Land") and not p.face_down and p.tapped),
                                       "creatures": [{"name": o.shown(p), "pt": "%d/%d" % o.stats(p), "tapped": p.tapped,
-                                                     "sick": p.sick} for p in o.battlefield if p.is_("Creature") or p.face_down]}
+                                                     "sick": p.sick and "Haste" not in o.kws(p, my_turn=True)} for p in o.battlefield if p.is_("Creature") or p.face_down]}
                                   for n, o in VPS.items() if n != sn}
                 for c_ in [*(v.get("hand") or []), *(v.get("exile_playable") or [])]:   # what each card can aim at right now: public cards only
                     for sl in c_.get("slots") or []:
@@ -8079,6 +8095,12 @@ class H(BaseHTTPRequestHandler):
                 if pilot and act in ("land", "attack", "end", "next") and PHASE["player"] is not None and not on_turn(sn):
                     self._refused(act, "not-your-turn", "")
                     return self._send(409, {**phase_public(), "error": f"it's {PHASE['player']}'s turn: {act} is only for your own turn"})
+                if pilot and act == "land" and PHASE["player"] is not None and STEPS[PHASE["step"]] in ("untap", "upkeep", "draw", "end step", "cleanup"):
+                    # (ai_advance only walks a seat on from combat, so a land pressed in upkeep went straight onto the battlefield, and the
+                    # turn's own begin then reset the land drop: live draft night, 2026-12-13)
+                    why_ = f"a land is played in your own main phase: it is your {STEPS[PHASE['step']]} step. Nothing was played"
+                    self._refused(act, "sorcery-speed", why_)
+                    return self._send(400, {"error": why_})
                 if pilot and act == "untap":
                     with PHASE_LOCK:
                         try:
@@ -8197,7 +8219,7 @@ class H(BaseHTTPRequestHandler):
                             and any(c.get("name", "").lower() == str(b.get("name", "")).lower() and ("Instant" in (c.get("types") or []) or "Flash" in __import__("player").printed_keywords(c)) for c in cast_pool(VPS[sn], b))
                         # v6c: the host's own fix-up actions (a permanent made from nothing) happen where the turn IS while this seat's combat
                         # is open: walking it on to main 2 from here used to deal the attack unblocked, behind the defender's back
-                        fixup_now = not pilot and act in ("put", "blink", "token", "manifest") and (combat_decl(sn) or {}).get("stage") not in (None, "done")
+                        fixup_now = not pilot and act in ("put", "return", "blink", "token", "manifest") and (combat_decl(sn) or {}).get("stage") not in (None, "done")
                         blocked = None if (instant_now or fixup_now) else ai_advance(sn, act)
                         if act == "next" and not blocked and not WINDOWS.get("ai_steps", True) and PHASE["player"] == sn:
                             # response windows off: nothing to wait for, but the step still moves (combat's unblocked damage goes as it leaves)
@@ -8967,6 +8989,10 @@ class H(BaseHTTPRequestHandler):
                         VP.draw(n)
                         private["drew"] = [c["name"] for c in VP.hand[before:]]
                         said = [f"{src.name}: I draw {len(private['drew'])} card{'s' if len(private['drew']) != 1 else ''}."]
+                    elif kind in ("surveil", "scry") and b.get("put") is None and VPS[VP.name].__dict__.get("asks"):
+                        real_ = VPS[VP.name]
+                        real_.__dict__["pending_" + kind] = real_.__dict__.get("pending_" + kind, 0) + n
+                        said = [f"{src.name}: I {kind} {n}."]
                     elif kind in ("surveil", "scry"):
                         top = VP.peek(1)
                         private["top"] = top
@@ -9201,6 +9227,8 @@ class H(BaseHTTPRequestHandler):
                     said = [f"I take {VP.hand[-1]['name']} from {b['from']}'s hand to cast it."]
                 elif action == "put":                      # ninjutsu / "put onto the battlefield" from hand
                     said = VP.put(b["name"], tapped=bool(b.get("tapped")))
+                elif action == "return":                   # host only (not in PILOT_ACTIONS): graveyard → battlefield
+                    said = VP.reanimate(str(b.get("name", "")), tapped=bool(b.get("tapped")))
                 elif action == "blink":
                     said = VP.blink(b["ref"])
                 elif action == "draw":
@@ -9300,7 +9328,8 @@ class H(BaseHTTPRequestHandler):
                 if action in ("cast", "activate", "turn-up") and VP.name in HELD["waiting"]:
                     HELD["waiting"].discard(VP.name)     # it responded: that was its answer
                     HELD.setdefault("responded", set()).add(VP.name)
-                    HELD["until"] = max(HELD["until"], time.time() + RESPOND_SECS)    # (time for "pay or not", if that is now asked)
+                    HELD["floor"] = time.time() + max(respond_secs(VP.name), respond_secs(HELD["seat"]))
+                    HELD["until"] = max(HELD["until"], HELD["floor"])    # (time for "pay or not", or the response's own target)
                 held_progress()
             for v_ in list(VPS.values()):              # what the table did not do says so, where everyone can read it (never silently nothing)
                 for t_ in list(v_.todo):
