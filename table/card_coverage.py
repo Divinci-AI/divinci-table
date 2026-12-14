@@ -182,8 +182,12 @@ def classify_line(card: dict, line: str, lines: list[str], i: int) -> tuple[str,
         return ("activated: effect the table can't run", "manual")
     if re.match(r"\{|Tap (two|three|seven)|Sacrifice|Exile this card|Discard", l_act) and ":" in l_act:
         return ("activated: cost the table can't pay", "manual")
+    if "choose another target creature you control and target creature an opponent controls. You may have the chosen creatures fight each other" in l_:
+        return ("enters: duel", "handled" if _sentences_known(l_.split("enters, ", 1)[-1], short)[0] else "manual")
+    if player.COPY_ENTER_RX.match(l_):
+        return ("enters as a copy", "handled")
     # enters
-    m = re.match(r"(?:[A-Z][\w' ]{2,30} — )?When(?:ever)? (?!(?:A|An|Another|One|You)\b)(?![^,\n]* or another)(?:this \w+|[A-Z][^,\n]*?) enters?(?: or attacks)?(?: the battlefield)?, (.+)$", l_)
+    m = re.match(r"(?:[A-Z][\w' ]{2,30} — )?When(?:ever)? (?!(?:A|An|Another|One|You)\b)(?![^,\n]* or another)(?:this \w+|[A-Z][^,\n]*?) enters?(?: or attacks| or deals combat damage to a player)?(?: the battlefield)?, (.+)$", l_)
     if m:
         clause = m.group(1)
         if re.match(r"choose (one|up to one|two)\s*[—-]", clause, re.I):
@@ -197,8 +201,6 @@ def classify_line(card: dict, line: str, lines: list[str], i: int) -> tuple[str,
             return ("enters: fetch copies", "handled")
         if re.search(r"search your library for", clause) and player.effect_shape(clause) and player.effect_shape(clause)[0] == "tutor":
             return ("enters: search", "handled")
-        if "or attacks" in l_:
-            return ("enters or attacks", "manual")
         ok, _ = _sentences_known(clause, short)
         if ok:
             return ("enters: " + (player.effect_shape(clause)[0] if player.effect_shape(clause) else "self-contained"), "handled")

@@ -282,9 +282,21 @@ def num(word: str) -> int:
 # ── what a spell or an enters trigger aims at. One clause, one slot; the table carries out only what it can name here. ──
 #   side: "opp" (an opponent's), "own" (yours), "any" (anyone's); kinds: what kind of permanent; extra: a test the permanent must pass.
 SHAPES = [
+    # ── retro 2026-12-14: the enters triggers that were "By hand" (their sentences are one effect: see _sentences) ──
+    ("reanimate-copy", re.compile(r"Exile target creature card with mana value (\d+) or less from your graveyard(?:\.| \|\|and\|\|) Create a token that's a copy of it(?:\.| \|\|and\|\|) "
+                                  r"That token gains haste(?:\.| \|\|and\|\|) Sacrifice it at the beginning of the next end step", re.I), "own", (), False),
+    ("dig-assimilate", re.compile(r"target opponent exiles cards from the top of their library until they exile a creature card(?:\.| \|\|and\|\|) Assimilate that card", re.I), "opp", (), True),
+    ("assimilate-gy", re.compile(r"assimilate target creature card from an opponent's graveyard", re.I), "opp", (), False),
+    ("exile-gy", re.compile(r"exile target opponent's graveyard", re.I), "opp", (), True),
+    ("return-on-death", re.compile(r"Choose up to one other target creature(?:\.| \|\|and\|\|) When it dies this turn, return that card to the battlefield under its owner's control "
+                                   r"with a \+1/\+1 counter on it at the beginning of the next end step", re.I), "any", ("Creature",), False),
+    ("duel", re.compile(r"choose another target creature you control and target creature an opponent controls(?:\.| \|\|and\|\|) You may have the chosen creatures fight each other"
+                        r"(?:\.| \|\|and\|\|) Whenever a creature that fought this way dies this turn, you draw a card", re.I), "own", ("Creature",), False),
+    ("rally", re.compile(r"one or two target Klingons and/or Warriors you control gain flying until end of turn", re.I), "own", ("Creature",), False),
+    ("bounce", re.compile(r"Return up to one other target creature or artifact you control to its owner's hand()", re.I), "own", ("Creature", "Artifact"), False),
     # (shape name, regex over the text, side, kinds, player_ok)
     ("damage", re.compile(r"deals (\d+) damage to any target", re.I), "any", ("Creature", "Spacecraft"), True),
-    ("damage", re.compile(r"deals (\d+) damage to target (?:attacking )?creature(?! you control)(?: an opponent controls)?", re.I), "any", ("Creature",), False),
+    ("damage", re.compile(r"deals (\d+) damage to target (?:attacking |tapped )?creature(?! you control)(?: an opponent controls)?", re.I), "any", ("Creature",), False),
     ("damage-x", re.compile(r"deals twice X damage to target creature", re.I), "any", ("Creature",), False),
     # Saavik, Stoic Student
     ("damage-types", re.compile(r"deals X damage to target attacking or blocking creature an opponent controls, where X is the number of creature types among non-Borg creatures you control", re.I),
@@ -294,7 +306,7 @@ SHAPES = [
     ("destroy", re.compile(r"Destroy target creature", re.I), "any", ("Creature",), False),
     # U.S.S. Excelsior: only a creature that is tapped, when named and again when it resolves (the slot's "tapped")
     ("destroy", re.compile(r"Destroy target tapped creature(?: an opponent controls)?", re.I), "any", ("Creature",), False),
-    ("destroy", re.compile(r"Destroy target artifact or enchantment", re.I), "any", ("Artifact", "Enchantment"), False),
+    ("destroy", re.compile(r"Destroy (?:up to one )?target artifact or enchantment", re.I), "any", ("Artifact", "Enchantment"), False),
     ("destroy", re.compile(r"Destroy target artifact", re.I), "any", ("Artifact",), False),
     ("exile", re.compile(r"Exile target creature or Spacecraft", re.I), "any", ("Creature", "Spacecraft"), False),
     # Borg Cube: "If you can't, exile up to one target creature": exiled WITH the source (Perm.exiled_with), for it to assimilate later
@@ -336,7 +348,7 @@ SHAPES = [
     ("distribute", re.compile(r"Distribute two \+1/\+1 counters among one or two target creatures", re.I), "any", ("Creature",), False),
     ("fight", re.compile(r"Target creature you control fights up to one target creature an opponent controls", re.I), "own", ("Creature",), False),
     # "Return (up to one | up to two | one or two | two) target <kind> card(s) from your graveyard to your hand / the battlefield": group 1 says how many (RAISE_COUNTS)
-    ("raise", re.compile(r"Return (up to (?:one|two|three) |one or two |two |three )?(?:other )?target ([\w,/' -]+?) cards?(?: with mana value (\d+) or less)? from your graveyard to (your hand|the battlefield)", re.I), "own", (), False),
+    ("raise", re.compile(r"Return (up to (?:one|two|three) |one or two |two |three )?(?:other )?target ([\w,/' -]+?) cards?(?: with mana value (\d+) or less)? from your graveyard to (your hand|the battlefield)( with a finality counter on it)?", re.I), "own", (), False),
     # Replicator, Jurati: only the plain wording (an "…, except …" copy says more than the table does, and stays by hand)
     ("copy-token", re.compile(r"Create a (tapped )?token that's a copy of target (artifact )?token you control\.?$", re.I), "own", (), False),
     ("exile-card", re.compile(r"Exile (up to one )?target card from a graveyard", re.I), "any", (), False),
@@ -364,6 +376,9 @@ def raise_counts(m) -> tuple[int, int]:
 
 
 COLOUR_WORDS = {"white": "W", "blue": "U", "black": "B", "red": "R", "green": "G"}
+
+
+COPY_ENTER_RX = re.compile(r"You may have this creature enter as a copy of any artifact or creature on the battlefield", re.I)
 
 
 def card_fits(c: dict, phrase: str, mv: int | None = None) -> bool:
@@ -481,7 +496,7 @@ def _new_id() -> int:
 DIED_THIS_TURN = [False]                    # "if a creature died this turn" (Planetary Bombardment); reset when the turn turns over
 DEATH_TICK = [1]                            # moves on each turn: "this ability triggers only once each turn"
 MANUAL_ZONES = ("hand", "battlefield", "graveyard", "exile", "library-top", "library-bottom")      # a person's manual moves (T10)
-COUNTER_KINDS = {"+1/+1": "counters", "charge": "charge", "quest": "quest", "lore": "lore", "stun": "stun", "promotion": "promo", "loyalty": "counters"}
+COUNTER_KINDS = {"+1/+1": "counters", "charge": "charge", "quest": "quest", "lore": "lore", "stun": "stun", "promotion": "promo", "loyalty": "counters", "finality": "finality"}
 # (retro 2026-11-22, Support Mission) Its trigger — the one creature-enter trigger the runner answers BY ITSELF, in creature_entered:
 # a quest counter on the enchantment, one +1/+1 (or two, from its threshold on) on the creature that entered. read twice by the same regex:
 # by the runner and by enter_todo, so a runner and its by-hand note can never disagree.
@@ -596,7 +611,27 @@ def type_refusal(p, kinds) -> str | None:
     return "isn't " + " or ".join(("an " if k[0] in "AEIOU" else "a ") + k.lower() for k in kinds) + (" (a Spacecraft is a creature only once it is stationed)" if "Spacecraft" in (p.card.get("subtypes") or []) else "")
 
 
+ENTERS_SLOTS_RX = re.compile(r"When(?:ever)? (?!(?:A|An|Another|One|You)\b)(?![^,\n]* or another)(?:this \w+|[A-Z][^,\n]*?) enters?(?: or attacks| or deals combat damage to a player)?, ([^\n]+)")
+
+
 def card_slots(card: dict, mode_text: str | None = None) -> list[dict]:
+    """_card_slots, and for a permanent's own enters trigger: a slot that may be left out of the CAST (it is asked when the card enters) but not
+    declined is marked "must", so no page offers "none" for it (retro 2026-12-14: U.S.S. Excelsior's destroy is not optional)."""
+    out = _card_slots(card, mode_text)
+    if mode_text and re.match(r"\s*you may ", mode_text, re.I):     # "you may return …" is a may: it can be declined
+        out = [{**sl, "optional": True} for sl in out]
+    types = card.get("types") or []
+    if mode_text is None and out and "Instant" not in types and "Sorcery" not in types:
+        m = ENTERS_SLOTS_RX.search(card.get("text") or "")
+        if m:
+            asked = _card_slots({"name": card.get("name"), "types": ["Instant"]}, m.group(1))
+            for sl, now in zip(out, asked):
+                if sl.get("optional") and not now.get("optional"):
+                    sl["must"] = True
+    return out
+
+
+def _card_slots(card: dict, mode_text: str | None = None) -> list[dict]:
     """What the player must aim this at, read from the card's words: [{side, kinds, optional, label, player_ok, power_min, not_kinds, attacking}].
     Empty when nothing is aimed, or when the table can't carry the aimed part out: then there is nothing to ask for."""
     if mode_text is not None:
@@ -604,7 +639,7 @@ def card_slots(card: dict, mode_text: str | None = None) -> list[dict]:
     elif "Instant" in (card.get("types") or []) or "Sorcery" in (card.get("types") or []):
         text = card.get("text") or ""
     else:
-        m = re.search(r"When(?:ever)? (?!(?:A|An|Another|One|You)\b)(?![^,\n]* or another)(?:this \w+|[A-Z][^,\n]*?) enters?(?: or attacks)?, ([^\n]+)", card.get("text") or "")
+        m = ENTERS_SLOTS_RX.search(card.get("text") or "")
         text = m.group(1) if m else ""
         if m and re.search(r"choose (one|two)", text):
             return []                                      # modal enters triggers have their own picker on /hand
@@ -620,6 +655,24 @@ def card_slots(card: dict, mode_text: str | None = None) -> list[dict]:
     if kind == "tutor":
         return [{"zone": "library", "side": "own", "phrase": re.sub(r"\s+card or\s+", " or ", m.group(2)).replace(" card", ""), "optional": bool(m.group(1)) or not is_spell_ or True,
                  "label": "from your library: " + m.group(2) + " (" + m.group(3).lower() + ")"}]
+    later_ = mode_text is None and not is_spell_          # a permanent's trigger may be left out of the cast: it asks when the card enters
+    if kind == "reanimate-copy":
+        return [{"zone": "graveyard", "side": "own", "phrase": "creature", "mv": int(m.group(1)), "best": True, "optional": later_,
+                 "label": f"a creature card (mana value {m.group(1)} or less) from your graveyard, to copy"}]
+    if kind == "assimilate-gy":
+        return [{"zone": "graveyard", "side": "opp", "phrase": "creature", "mv": None, "best": True, "optional": later_,
+                 "label": "a creature card in an opponent's graveyard, to assimilate"}]
+    if kind in ("dig-assimilate", "exile-gy"):
+        return [{"side": "opp", "kinds": [], "players_only": True, "player_ok": True, "optional": later_,
+                 "label": "the opponent who exiles from their library" if kind == "dig-assimilate" else "whose graveyard to exile"}]
+    if kind == "return-on-death":
+        return [{"side": "any", "kinds": ["Creature"], "optional": True, "other": True, "label": "return it if it dies this turn"}]
+    if kind == "duel":
+        return [{"side": "own", "kinds": ["Creature"], "optional": later_, "other": True, "label": "another creature of yours"},
+                {"side": "opp", "kinds": ["Creature"], "optional": later_, "label": "and a creature an opponent controls"}]
+    if kind == "rally":
+        one = {"side": "own", "kinds": ["Creature"], "subtypes": ["Klingon", "Warrior"]}
+        return [{**one, "optional": later_, "label": "flying: a Klingon or Warrior"}, {**one, "optional": True, "label": "and a second"}]
     if kind == "distribute":
         return [{"side": "any", "kinds": ["Creature"], "optional": False, "label": "a +1/+1 counter on"}, {"side": "any", "kinds": ["Creature"], "optional": True, "label": "and the other on (or both on the first)"}]
     if kind == "fight":
@@ -657,10 +710,11 @@ def card_slots(card: dict, mode_text: str | None = None) -> list[dict]:
     if kind == "exile-until":
         return [{"side": "any", "kinds": ["Artifact", "Creature"], "optional": True, "label": "exile, until a later chapter", "nontoken": bool(m.group(1))}]
     if kind == "exile-held":
+        may_ = "up to" in m.group(0).lower() or not is_spell_
         what = m.group(1).lower()
         kinds_ = {"nonland permanent": ["Creature", "Artifact", "Enchantment", "Planeswalker"], "creature": ["Creature"], "artifact": ["Artifact"], "enchantment": ["Enchantment"],
                   "artifact or creature": ["Artifact", "Creature"]}[what]
-        return [{"side": "opp" if m.group(2) else "any", "kinds": kinds_, "optional": not is_spell_ or True, "label": "exile, until it leaves the battlefield",
+        return [{"side": "opp" if m.group(2) else "any", "kinds": kinds_, "optional": may_, "label": "exile, until it leaves the battlefield",
                  **({"not_kinds": ["Land"]} if what == "nonland permanent" else {})}]
     if kind in ("discard", "exile-hand"):
         return [{"zone": "hand", "side": "own", "phrase": "", "optional": bool(m.group(1)), "label": "discard a card" if kind == "discard" else "exile a card from your hand"}]
@@ -710,7 +764,7 @@ def card_slots(card: dict, mode_text: str | None = None) -> list[dict]:
         slot["attacking"] = True
     if "target attacking or blocking creature" in text:
         slot["in_combat"] = True                           # attacking or blocking, right now (the server knows the combat)
-    if "another target" in m.group(0):
+    if re.search(r"\b(another|other) target\b", m.group(0), re.I):
         slot["other"] = True
     if "you control" in m.group(0):
         slot["side"] = "own"
@@ -722,6 +776,8 @@ def card_slots(card: dict, mode_text: str | None = None) -> list[dict]:
     if slot["side"] != "own" and (kind in HOSTILE or (kind == "pump" and m.group("bp").startswith("-"))):
         slot["hostile"] = True                             # it hurts what it aims at: the opponents' are listed first, and none is chosen for the player
         slot["card"] = card.get("name")
+    if kind == "damage" and "tapped creature" in m.group(0).lower():
+        slot["tapped"], slot["label"] = True, "damage to (a tapped creature)"
     out = [slot]
     if re.search(r"Destroy target land you control", text):
         out.append({"side": "own", "kinds": ["Land"], "optional": False, "label": "a land of yours to destroy"})
@@ -755,6 +811,8 @@ class Perm:
     promo: int = 0                          # promotion counters (Beckett Mariner)
     lore: int = 0                           # Saga lore counters
     sac_at_end: bool = False                # "sacrifice it at the beginning of the next end step"
+    sac_any: bool = False                   # …and whoever's end step comes next does it (Blastoneuron), not only its controller's
+    finality: int = 0                       # "with a finality counter on it": if it would die, it is exiled instead
     attacked_turn: int = 0                  # "if this creature attacked this turn"
     quest: int = 0                          # quest counters (Exploratory Mission)
     exile_tick: int = 0                     # "if that creature would die this turn, exile it instead": the turn tick (DEATH_TICK) it holds for
@@ -979,7 +1037,13 @@ class VirtualPlayer:
                     self.cmdr_in_zone = False                # a flickered commander went to the command zone: it comes back from there
                 elif not self.leave_exile(c):
                     continue                                 # no longer in exile: it does not come back
-            p = Perm(c, sick="Haste" not in printed_keywords(c))
+            if e.get("grave"):                               # it died and comes back from its owner's graveyard, if it is still there
+                i = next((k for k, x in enumerate(self.graveyard) if x is c), None)
+                if i is None:
+                    continue
+                self.graveyard.pop(i)
+                said += self.left_graveyard()
+            p = Perm(c, sick="Haste" not in printed_keywords(c), counters=e.get("counter") or 0)
             self.battlefield.append(p)
             said.append(f"{c['name']} returns to the battlefield ({e.get('by') or 'delayed'}).")
             said += self.creature_entered(p)              # (a Spacecraft too: Zefram's two extra charge counters)
@@ -1307,6 +1371,18 @@ class VirtualPlayer:
         on a Spacecraft, Sickbay's life, Kira's pump, Support Mission's quest counter and the creature's own. A same-shape trigger the table does
         NOT run by itself says so, once per instance (enter_todo below)."""
         said = []
+        if not probing() and not p.face_down and not p.__dict__.get("copy_done") and COPY_ENTER_RX.search(p.card.get("text") or ""):
+            p.__dict__["copy_done"] = True
+            cands = [(o, x) for o in (self, *self.opponent_seats()) for x in o.battlefield if x is not p and (x.face_down or x.is_("Creature") or x.is_("Artifact"))]
+            if cands and self.__dict__.get("asks"):
+                p.__dict__["copy_pending"] = True          # nothing about it happens until it is answered: enter_as_copy does the entering
+                options = [{"label": f"{o.shown(x)}" + (f" ({o.name}'s)" if o is not self else " (mine)"),
+                            "do": {"kind": "call", "method": "enter_as_copy", "args": [p.id, o.name, x.id]}} for o, x in cands]
+                options.append({"label": f"don't copy: enter as {p.name}", "do": {"kind": "call", "method": "enter_as_copy", "args": [p.id, None, None]}})
+                return self.ask_option(p, p.card.get("text") or "", options, label="enter as a copy of")
+            if cands:
+                o, x = max(cands, key=lambda ox: (ox[1].is_("Creature"), sum(ox[0].stats(ox[1]))))
+                said += self._become_copy(p, o, x)
         for q in self.battlefield:
             if q.face_down:
                 continue
@@ -1333,6 +1409,52 @@ class VirtualPlayer:
                 p.counters += n
                 said.append(f"{q.name} gets a quest counter ({q.quest}); {self.shown(p)} gets {'a +1/+1 counter' if n == 1 else 'two +1/+1 counters'}.")
         return said + self.enter_todo(p)
+
+    def _become_copy(self, p: Perm, owner, x: Perm) -> list[str]:
+        """p takes x's copiable values (its printed card; a face-down one is a nameless 2/2), not legendary, and the same counters on top of its
+        own. It is the printed card again as soon as it leaves (orig_card)."""
+        if x.face_down:
+            card = {"name": "Face-down creature", "types": ["Creature"], "subtypes": [], "supertypes": [], "power": "2", "toughness": "2", "text": "", "keywords": []}
+        else:
+            card = copy.deepcopy(x.card if x.__dict__.get("is_copy") else (x.orig_card or x.card))
+        card["supertypes"] = [s for s in (card.get("supertypes") or []) if s != "Legendary"]
+        if card.get("type"):
+            card["type"] = card["type"].replace("Legendary ", "")
+        was = p.name
+        p.orig_card = p.orig_card or p.card
+        p.card = card
+        p.__dict__["is_copy"] = True
+        p.sick = "Haste" not in printed_keywords(card)
+        for attr in set(COUNTER_KINDS.values()):
+            setattr(p, attr, getattr(p, attr) + getattr(x, attr))
+        if p.is_("Planeswalker") and not x.is_("Planeswalker"):
+            p.counters += int(card.get("loyalty") or 0)
+        return [f"{was} enters as a copy of {owner.shown(x)}" + (f" ({owner.name}'s)" if owner is not self else "") + "."]
+
+    def enter_as_copy(self, pid: int, seat_name: str | None, target_id: int | None) -> list[str]:
+        """The answer to Dominion Saboteur's question: copy that permanent, or (seat_name None) enter as itself. Then it enters for real."""
+        p = next((q for q in self.battlefield if q.id == pid), None)
+        if p is None or not p.__dict__.pop("copy_pending", False):
+            return ["It is no longer on the battlefield: nothing to copy."]
+        said = []
+        if seat_name is not None:
+            o = next((v for v in (self, *self.opponent_seats()) if v.name == seat_name), None)
+            x = next((q for q in o.battlefield if q.id == target_id), None) if o else None
+            said += self._become_copy(p, o, x) if x is not None else [f"That permanent is gone: {p.name} enters as itself."]
+        else:
+            said.append(f"{p.name} enters as itself.")
+        said += self.creature_entered(p)
+        if p.is_("Land"):
+            said += self.land_entered(p)
+        aimed_, self.__dict__["etb_aim"] = self.__dict__.get("etb_aim") or [], []
+        try:
+            said += self.enter_effects(p, lambda card, cands: max(cands, key=lambda k: self.stats(k)[0]))
+        finally:
+            self.__dict__["etb_aim"] = aimed_
+        said += self.saga_entered(p)
+        if p.is_("Enchantment"):
+            said += self.on_enchantment_enters(p)
+        return said
 
     def enter_todo(self, p: Perm) -> list[str]:
         """"(retro 2026-11-22, Support Mission) A "Whenever (…) creature(s) you control enters, …" trigger on this board the table does not run
@@ -1728,6 +1850,11 @@ class VirtualPlayer:
         text = re.sub(r"(Whenever a creature you control enters, put a quest counter on this \w+)\. (Put a \+1/\+1 counter on that creature)\. "
                       r"(If this \w+ has \w+ or more quest counters on it, instead put two \+1/\+1 counters on that creature)",
                       r"\1, \2, and \3", text, flags=re.I)
+        for rx_ in (r"(exile target creature card with mana value \d+ or less from your graveyard)\. (Create a token that's a copy of it)\. (That token gains haste)\. (Sacrifice it at the beginning of the next end step)",
+                    r"(target opponent exiles cards from the top of their library until they exile a creature card)\. (Assimilate that card)\. (They put the rest on the bottom(?: of their library)? in (?:a )?random order)",
+                    r"(Choose up to one other target creature)\. (When it dies this turn, return that card to the battlefield under its owner's control [^.|]*)",
+                    r"(choose another target creature you control and target creature an opponent controls)\. (You may have the chosen creatures fight each other)\. (Whenever a creature that fought this way dies this turn, you draw a card)"):
+            text = re.sub(rx_, lambda m_: " ||and|| ".join(m_.groups()), text, flags=re.I)
         text = HAND_PEEKS_RX.sub(lambda m: next(w for g, w in HAND_PEEK_WORDS if m.group(g)), text)
         for raw in re.split(r"(?<=[.])\s+|\n", text):
             raw = raw.strip()
@@ -2378,6 +2505,21 @@ class VirtualPlayer:
             for a_ in picks:
                 a_["perm"].counters += 1
             return [f"{a_['owner'].shown(a_['perm'])} gets a +1/+1 counter." for a_ in picks]
+        if re.search(r"it and up to one target creature you control phase out", t, re.I):
+            return self._phase_offer(src, t)
+        if re.match(r"(?:choose another target creature you control and target creature an opponent controls)", t, re.I) and len(aim) >= 2:
+            return self._duel(src, t, aim.pop(0), aim.pop(0))
+        if re.search(r"one or two target Klingons and/or Warriors you control gain flying", t, re.I) and aim:
+            picks = []
+            while aim and "perm" in aim[0] and len(picks) < 2:
+                picks.append(aim.pop(0))
+            got = []
+            for a_ in picks:
+                q_ = a_["perm"]
+                if not a_.get("gone") and q_ in a_["owner"].battlefield and q_ not in got:
+                    q_.temp_kw = tuple(dict.fromkeys((*q_.temp_kw, "Flying")))
+                    got.append(q_)
+            return [f"{self.shown(q_)} gains flying until end of turn." for q_ in got] or ["No target."]
         if re.search(r"Target creature you control fights up to one target creature an opponent controls", t, re.I) and len(aim) >= 2:
             me_, foe_ = aim.pop(0), aim.pop(0)
             if "perm" not in foe_ or me_.get("gone") or foe_.get("gone") or me_["perm"] not in me_["owner"].battlefield or foe_["perm"] not in foe_["owner"].battlefield:
@@ -2424,6 +2566,22 @@ class VirtualPlayer:
                     return None
                 best = max(pool, key=lambda k: self.stats(k)[0])
                 return [f"(No target named: {self.shown(best)}, my biggest creature.)"] + self._aimed(src, shape, t, {"perm": best, "owner": self})
+            if shape[0] == "reanimate-copy":                # an engine seat: the dearest creature card it may
+                pool = [c for c in self.graveyard if card_fits(c, "creature", int(shape[1].group(1)))]
+                if not pool:
+                    return [f"{who}: no creature card to exile."]
+                return self._aimed0(src, shape, t, {"card": max(pool, key=lambda c: float(c.get("manaValue") or 0)), "owner": self})
+            if shape[0] == "assimilate-gy":
+                pool = [] if probing() else [(c, o) for o in self.opponent_seats() for c in o.graveyard if card_fits(c, "creature")]
+                if not pool:
+                    return ["(assimilate)"] if probing() else [f"{who}: no creature card to assimilate."]
+                c_, o_ = max(pool, key=lambda x: float(x[0].get("manaValue") or 0))
+                return self._aimed0(src, shape, t, {"card": c_, "owner": o_})
+            if shape[0] in ("dig-assimilate", "exile-gy"):
+                opps = [] if probing() else self.opponent_seats()
+                if not opps:
+                    return ["(opponent)"] if probing() else None
+                return self._aimed0(src, shape, t, {"player": opps[0].name})
             if shape[0] == "peek-hand":                     # an engine seat: the (first) opponent's hand
                 return self._aimed0(src, shape, t, {"player": None})
             if shape[0] == "damage-opp":                    # an engine seat: the opponent (the first, at a bigger table)
@@ -2461,7 +2619,7 @@ class VirtualPlayer:
         if m.group(4).lower() == "your hand":
             o.hand.extend(moved)
             return said + [f"{c['name']} returns to my hand." for c in moved] + left_
-        perms = [Perm(c, sick="Haste" not in printed_keywords(c)) for c in moved]
+        perms = [Perm(c, sick="Haste" not in printed_keywords(c), finality=1 if m.group(5) else 0) for c in moved]
         o.battlefield.extend(perms)
         said += [f"{c['name']} returns to the battlefield." for c in moved] + left_
         for q in perms:
@@ -2469,10 +2627,60 @@ class VirtualPlayer:
             said += o.creature_entered(q) + lands_ + o.enter_effects(q, lambda card, cands: max(cands, key=lambda k: o.stats(k)[0])) + o.saga_entered(q)
         return said
 
+    def _duel(self, src, text, mine, theirs) -> list[str]:
+        """T'Pring: the two named creatures may fight; whichever of them dies this turn, this seat draws a card."""
+        if probing():
+            return ["(duel)"]
+        for a in (mine, theirs):
+            if a.get("gone") or "perm" not in a or a["perm"] not in a["owner"].battlefield:
+                return ["Nothing to fight."]
+        args = [mine["owner"].name, mine["perm"].id, theirs["owner"].name, theirs["perm"].id]
+        names = f"{mine['owner'].shown(mine['perm'])} and {theirs['owner'].shown(theirs['perm'])}"
+        if not self.__dict__.get("asks"):
+            return self.duel_fight(*args)
+        return self.ask_option(src, text, [{"label": f"{names} fight", "do": {"kind": "call", "method": "duel_fight", "args": args}},
+                                           {"label": "No fight", "do": {"kind": "note", "text": "they don't fight."}}], label="have them fight?")
+
+    def duel_fight(self, seat_a: str, id_a: int, seat_b: str, id_b: int) -> list[str]:
+        seats = {v.name: v for v in (self, *self.opponent_seats())}
+        sides = [(seats.get(n), next((q for q in seats[n].battlefield if q.id == i), None) if n in seats else None) for n, i in ((seat_a, id_a), (seat_b, id_b))]
+        (oa, a), (ob, b) = sides
+        if a is None or b is None:
+            return ["Nothing to fight."]
+        for q in (a, b):
+            q.death_riders = (*q.death_riders, (DEATH_TICK[0], self, "draw a card", "T'Pring"))
+        pa, pb = oa.stats(a)[0], ob.stats(b)[0]
+        dta, dtb = "Deathtouch" in oa.kws(a, my_turn=True), "Deathtouch" in ob.kws(b)
+        na, nb = oa.shown(a), ob.shown(b)
+        return ob.deal_damage(b, pa, deathtouch=dta, source=na) + oa.deal_damage(a, pb, deathtouch=dtb, source=nb)
+
+    def _phase_offer(self, src, text) -> list[str]:
+        """U.S.S. Defiant, Mirror Migrant: it, and up to one other creature of this seat's, phase out until its next turn."""
+        if probing():
+            return ["(phase)"]
+        if src is None or src not in self.battlefield:
+            return ["It has left the battlefield: nothing phases out."]
+        others = [q for q in self.creatures() if q is not src]
+        if not others or not self.__dict__.get("asks"):
+            return self.phase_out([src.id])
+        options = [{"label": f"it and {self.shown(q)}", "do": {"kind": "call", "method": "phase_out", "args": [[src.id, q.id]]}} for q in others]
+        options.append({"label": f"only {self.shown(src)}", "do": {"kind": "call", "method": "phase_out", "args": [[src.id]]}})
+        return self.ask_option(src, text, options, label="what phases out")
+
+    def phase_out(self, ids: list) -> list[str]:
+        """Phased out permanents aren't on the battlefield until this seat's next untap: same objects, nothing enters or leaves."""
+        going = [q for q in self.battlefield if q.id in ids or q.attached_to in ids]
+        if not going:
+            return ["Nothing to phase out."]
+        for q in going:
+            self.battlefield.remove(q)
+        self.__dict__.setdefault("phased", []).extend(going)
+        return [f"{', '.join(q.name for q in going)} phase{'s' if len(going) == 1 else ''} out until my next turn."]
+
     def copiable_tokens(self, artifact_only: bool = False) -> list:
         return [q for q in self.battlefield if q.token and (not artifact_only or (not q.face_down and q.is_("Artifact")))]
 
-    def copy_token(self, p: Perm, tapped: bool = False) -> list[str]:
+    def copy_token(self, p: Perm, tapped: bool = False, haste: bool = False, sac_any: bool = False) -> list[str]:
         """A new token that's a copy of token p: its copiable values (what its card says: name, types, printed power and toughness, keywords,
         text), never its counters, damage, attachments or "until end of turn" changes. It enters like any permanent, its triggers once each."""
         if p.face_down:                                    # a face-down permanent's copiable values: a nameless 2/2 creature, nothing else
@@ -2488,7 +2696,11 @@ class VirtualPlayer:
             return self.add_role(max(pool, key=lambda k: self.stats(k)[0]), p.role)
         subs = card.get("subtypes") or []
         body = "Creature" in (card.get("types") or []) or "Spacecraft" in subs
-        q = Perm(card, token=True, tapped=tapped, sick=body and "Haste" not in printed_keywords(card))
+        q = Perm(card, token=True, tapped=tapped, sick=body and not haste and "Haste" not in printed_keywords(card))
+        if haste:
+            q.temp_kw = ("Haste",)
+        if sac_any:
+            q.sac_at_end = q.sac_any = True
         if q.is_("Planeswalker"):
             q.counters = int(card.get("loyalty") or 0)
         self.battlefield.append(q)
@@ -2658,6 +2870,56 @@ class VirtualPlayer:
     def _aimed0(self, src, shape, text, a) -> list[str]:
         kind, m = shape[0], shape[1]
         who = self._subject(src)
+        if kind in ("reanimate-copy", "assimilate-gy"):
+            if probing():
+                return ["(card)"]
+            c, o = a.get("card"), a.get("owner")
+            i = next((k for k, x in enumerate(o.graveyard) if x is c), None) if o is not None else None
+            if i is None:
+                return [f"{who}: {a.get('gone') or 'that card has left the graveyard'}, so nothing happens."]
+            o.graveyard.pop(i)
+            o.exile_zone().append(c)
+            left_ = o.left_graveyard()
+            if kind == "assimilate-gy":
+                return left_ + self.assimilate(o, c, by=who)
+            said = [f"{who}: I exile {c['name']}."] + left_
+            return said + self.copy_token(Perm(c), haste=True, sac_any=True) + [f"It has haste and is sacrificed at the next end step."]
+        if kind in ("dig-assimilate", "exile-gy"):
+            if probing():
+                return ["(opponent)"]
+            o = next((v for v in self.opponent_seats() if v.name == a.get("player")), None)
+            if o is None:
+                return [f"{who}: no opponent."]
+            if kind == "exile-gy":
+                cards, o.graveyard[:] = list(o.graveyard), []
+                if not cards:
+                    return [f"{who}: {o.name}'s graveyard is empty."]
+                o.exile_zone().extend(cards)
+                if src is not None:
+                    src.exiled_with = (*src.exiled_with, *((o, c) for c in cards))
+                self.note_other(o, f"{who} exiles your graveyard.")
+                return [f"{who}: I exile {o.name}'s graveyard ({len(cards)} card{'s' if len(cards) != 1 else ''}: {', '.join(c['name'] for c in cards)})."] + o.left_graveyard()
+            seen, found = [], None
+            while o.library and found is None:
+                c = o.library.pop()                        # (the top is the end of the list)
+                o.exile_zone().append(c)
+                seen.append(c)
+                if "Creature" in (c.get("types") or []):
+                    found = c
+            rest = [c for c in seen if c is not found]
+            for c in rest:
+                o.leave_exile(c)
+            o.rng.shuffle(rest)
+            o.library[0:0] = rest
+            if found is None:
+                return [f"{who}: {o.name} has no creature card in their library."]
+            said = [f"{who}: {o.name} exiles {', '.join(c['name'] for c in seen)}."]
+            return said + self.assimilate(o, found, by=who)
+        if kind == "return-on-death" and "perm" in a:
+            if a.get("gone"):
+                return [f"{who}: {a['gone']}, so nothing happens to that target."]
+            a["perm"].__dict__["return_tick"] = (DEATH_TICK[0], who)
+            return [f"If {a['owner'].shown(a['perm'])} dies this turn, it comes back at the next end step with a +1/+1 counter."]
         if kind == "peek-hand":                            # "Look at target opponent's hand …": the table shows it to THIS seat only (reveal_begin)
             if "player" not in a:
                 return ["(look)"] if a else self._aimed0(src, shape, text, {"player": None})
@@ -2693,7 +2955,7 @@ class VirtualPlayer:
                 if m.group(4).lower() == "your hand":
                     o.hand.append(c)
                     return [f"{c['name']} returns to my hand."] + left_
-                q = Perm(c, sick="Haste" not in printed_keywords(c))
+                q = Perm(c, sick="Haste" not in printed_keywords(c), finality=1 if m.group(5) else 0)
                 o.battlefield.append(q)
                 lands_ = o.land_entered(q) if q.is_("Land") else []        # a land back from the graveyard enters like any land (R10)
                 return [f"{c['name']} returns to the battlefield."] + left_ + o.creature_entered(q) + lands_ \
@@ -4194,6 +4456,8 @@ class VirtualPlayer:
 
     def enter_effects(self, p, choose_target):
         """The parts of 'when this enters' that change ITS OWN board: tokens and Roles."""
+        if p.__dict__.get("copy_pending"):
+            return []                                      # not yet what it is going to be: enter_as_copy runs this
         text = p.card.get("text") or ""
         said = []
         if p.is_("Land") and re.search(r"When this land enters(?: the battlefield)?, you gain \d+ life", text):
@@ -4204,7 +4468,7 @@ class VirtualPlayer:
         # (Legends go by a shorter name in their own text: "When Captain Archer enters", "When David and Carol Marcus enter", so the subject is any
         # capitalised name there, as long as it is not another permanent's trigger: "a", "another", "… or another creature you control".)
         subj = r"(?!(?:A|An|Another|One|You)\b)(?![^,\n]* or another)(?:this \w+|[A-Z][^,\n]*?)"
-        etb = re.search(rf"When(?:ever)? {subj} enters?(?: or attacks)?(?: the battlefield)?, ([^.]+)\.", text)
+        etb = re.search(rf"When(?:ever)? {subj} enters?(?: or attacks| or deals combat damage to a player)?(?: the battlefield)?, ([^.]+)\.", text)
         clause = etb.group(1) if etb else (text if "Sorcery" in p.types else "")
         todo_clause = None
         handled = False
@@ -4285,7 +4549,8 @@ class VirtualPlayer:
                         said.append(f"(No target named: {self.shown(best)}, my biggest creature.)")
             gain_ = aimed and effect_shape(line)[0] == "gain-control"          # (an engine seat takes its own: _gain_control_effect)
             opp_offer = aimed and effect_shape(line)[0] == "opp-draw-offer"    # Tell Me What You See: an engine seat offers its (first) opponent
-            if self.can_run(line) and (aim or not aimed or self.__dict__.get("asks") or gain_ or opp_offer):
+            own_pick = aimed and effect_shape(line)[0] in ("reanimate-copy", "assimilate-gy", "dig-assimilate", "exile-gy")   # (an engine seat picks its own card / opponent)
+            if self.can_run(line) and (aim or not aimed or self.__dict__.get("asks") or gain_ or opp_offer or own_pick):
                 done, left = self.run_effects(p, line, aim=list(aim))
                 said += done
                 for x in left:
@@ -4677,6 +4942,10 @@ def _manual(cls):
         self.turn += 1
         self.land_played = False
         gone_ = self.impulse_expire()                      # (only what an end of turn the table never told this seat about left open)
+        back_ = self.__dict__.pop("phased", [])
+        if back_:
+            self.battlefield.extend(back_)                 # phasing in comes before the untap: they untap with the rest
+            gone_ = gone_ + [f"{', '.join(q.name for q in back_)} phase{'s' if len(back_) == 1 else ''} back in."]
         stunned = []
         kept = []
         for p in self.battlefield:
@@ -5129,6 +5398,13 @@ def _manual(cls):
                     self.todo.append(f"{p.name}: {m.group(1)}")
         return said
 
+    def sacrifice_next_end(self) -> list[str]:
+        """"Sacrifice it at the beginning of the next end step" on ANOTHER seat's turn (the table calls every other seat at an End)."""
+        said = []
+        for p in [p for p in self.battlefield if p.sac_any]:
+            said += self.move(f"#{p.id}", "graveyard")
+        return said
+
     def end_step(self) -> list[str]:
         """The end step of this seat's own turn: tokens that were only ever for this turn go."""
         said = self.step_triggers("your end step" if self.__dict__.get("skip_each_end") else "(?:your end step|each end step)")
@@ -5163,6 +5439,11 @@ def _manual(cls):
                 continue
             life[who] = life.get(who, 0) - n
             said.append(f"{self.shown(c)} deals {n} to {who}.")
+            hit_ = None if c.face_down else re.search(r"Whenever (?:this \w+|[A-Z][^,\n]*?) enters or deals combat damage to a player, ([^\n]+)", c.card.get("text") or "")
+            if hit_:
+                done_, left_ = self.run_effects(c, hit_.group(1))
+                said += [f"{self.shown(c)}: {x}" for x in done_]
+                self.todo += [f"{c.name} deals combat damage: {x}" for x in left_]
             auras = [a for a in self.battlefield if a.attached_to == c.id] if lki is None else list(lki.get("attached") or [])
             if auras and ellivere_draws:
                 self.draw(ellivere_draws)
@@ -5209,6 +5490,7 @@ def _manual(cls):
                     return saved + self.move(ref, to)
                 return saved
         instead = to == "graveyard" and (p.is_("Creature") or p.face_down) and p.exile_tick and p.exile_tick == DEATH_TICK[0] and not probing()
+        instead = instead or (to == "graveyard" and p.finality > 0 and not probing())
         if instead:
             to = "exile"                                   # "If that creature would die this turn, exile it instead": it never dies (no death triggers)
         died = to == "graveyard" and (p.is_("Creature") or p.face_down)
@@ -5238,7 +5520,7 @@ def _manual(cls):
                     {"hand": own.hand, "exile": own.exile_zone()}.get(dest, own.graveyard).append(xc)
                 self.note_other(own, f"{xc['name']} (your card) left the battlefield: it is in your {dest}.")
                 continue
-            if self.commander is not None and x.card["name"] == self.commander["name"]:
+            if self.commander is not None and xc["name"] == self.commander["name"]:
                 self.cmdr_in_zone = True
             elif dest == "hand":
                 self.hand.append(xc)
@@ -5259,13 +5541,18 @@ def _manual(cls):
                                  "shuffle": "is shuffled into my library"}.get(where, "")}[to]
         if p.token and to == "library":
             where_txt = "leaves the battlefield (a token: it's gone)"
-        cmdr_note = " (commander to the command zone)" if self.commander is not None and p.card["name"] == self.commander["name"] else ""
+        cmdr_note = " (commander to the command zone)" if self.commander is not None and (p.orig_card or p.card)["name"] == self.commander["name"] else ""
         if died and probing():                         # effect_known's scratch player: its own "when this dies" only, nothing the table hears
             self.own_death(p)
         elif died:
             DIED_THIS_TURN[0] = True
             p.__dict__["death_cause"] = cause or ("destroy" if destroy else "state")      # (for the public `died` event: how, in the engine's own words)
             self.own_death(p)
+            back_ = p.__dict__.get("return_tick")                  # Dr. McCoy: it comes back at the next end step, under its owner's control
+            owner_ = p.owner or self
+            printed_ = p.orig_card or p.card
+            if back_ and back_[0] == DEATH_TICK[0] and not p.token and not (owner_.commander is not None and printed_["name"] == owner_.commander["name"]):
+                owner_.__dict__.setdefault("delayed_returns", []).append({"card": printed_, "by": back_[1], "grave": True, "counter": 1})
             for tick, who_, sentence, label in p.death_riders:      # "When that creature dies this turn, you draw a card" (A Good Day to Die)
                 if tick == DEATH_TICK[0]:
                     done, left = who_.run_effects(None, sentence)
@@ -6189,7 +6476,7 @@ def _manual(cls):
             said += self.move(f"#{src.id}", "graveyard")
         return said + run()
 
-    for f in (mana_words, ability_why_not, zone_abilities, activate_zone, hand_card, hand_or_exile, top_sources, top_cast_card, top_castable, perm, ability_list, abilities, clear_until_eot, station, equip, landcycle, own_death, creature_died, tapped_triggers, begin_combat, end_step, activate, begin_turn, upkeep, manual_land, manual_cast, manual_attack, attack_refusal, attack_report, attack_triggers,
+    for f in (mana_words, ability_why_not, zone_abilities, activate_zone, hand_card, hand_or_exile, top_sources, top_cast_card, top_castable, perm, ability_list, abilities, clear_until_eot, station, equip, landcycle, own_death, creature_died, tapped_triggers, begin_combat, end_step, sacrifice_next_end, activate, begin_turn, upkeep, manual_land, manual_cast, manual_attack, attack_refusal, attack_report, attack_triggers,
               combat_damage, move, release_exiled, search_library, make_token, make_tokens, discard, mill, peek, topdeck, take_from_top, manual, host_temp, bottom,
               shuffle_library, mulligan, put, blink, cast_face_down, manifest, turn_up):
         setattr(cls, f.__name__, f)

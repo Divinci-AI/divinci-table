@@ -445,6 +445,9 @@ def zone_candidates(seat_name: str, slot: dict) -> list[dict]:
                 out.append({"at": n, "card": h["card"]["name"], "label": f"{n}'s {h['card']['name']} (being cast)"})
         return out
     seats = [seat_name] if slot.get("side") == "own" or slot.get("zone") in ("hand", "library") else list(VPS)
+    if slot.get("zone") == "graveyard" and slot.get("side") == "opp":
+        team = {seat_name, *teammates(seat_name)}
+        seats = [n for n in VPS if n not in team and not is_out(n)]
     for n in seats:
         o = VPS[n]
         zone = {"graveyard": o.graveyard, "hand": o.hand, "library": o.library}[slot["zone"]]
@@ -492,6 +495,8 @@ def aim_refusal(seat_name: str, slot: dict, owner, p, ward: bool = True) -> str 
         return f"{owner.shown(p)} has mana value {mv_:g}: this needs {slot['mv_max']} or less"
     if slot.get("of_seat") and owner.name != slot["of_seat"]:          # "for each opponent, … target creature THAT PLAYER controls": one question per opponent
         return f"{owner.shown(p)} isn't {slot['of_seat']}'s: this question is about {slot['of_seat']}'s creatures"
+    if slot.get("subtypes") and not {x.lower() for x in slot["subtypes"]} & {x.lower() for x in p.subtypes} and not p.face_down:
+        return f"{owner.shown(p)} isn't a {' or '.join(slot['subtypes'])}"
     if slot.get("subtype") and slot["subtype"].lower() not in [x.lower() for x in p.subtypes] and not p.face_down:
         return f"{owner.shown(p)} isn't a {slot['subtype']}"
     if slot.get("token_only") and not p.token:
@@ -9047,6 +9052,10 @@ class H(BaseHTTPRequestHandler):
                     real_.__dict__["skip_each_end"] = (VP.name, "end step") in STEP_FIRED   # a teammate's End already ran my "each end step"
                     try:
                         said = VP.end_step()
+                        for o_ in list(VPS.values()):          # "at the beginning of the next end step" on somebody else's board (Blastoneuron's copy)
+                            if o_.name != VP.name:
+                                for line_ in o_.sacrifice_next_end():
+                                    emit("say", speaker=o_.name, text=line_, action="trigger", auto=True)
                         for o_ in list(VPS.values()):          # "at the beginning of the next end step": every seat's delayed returns, this one's said here
                             back_ = o_.return_delayed()
                             if o_.name == VP.name:
@@ -9162,7 +9171,9 @@ class H(BaseHTTPRequestHandler):
                 elif action == "animate":                  # "becomes an X/Y artifact creature" (Depthshaker Titan, vehicles)
                     p = VP.perm(b["ref"])
                     card = dict(p.card)
-                    card["types"] = list(dict.fromkeys((card.get("types") or []) + ["Creature"]))
+                    card["types"] = list(dict.fromkeys((card.get("types") or []) + ["Artifact", "Creature"]))
+                    if card.get("type") and "Artifact" not in card["type"]:
+                        card["type"] = re.sub(r"^((?:(?:Legendary|Basic|Snow|World) )*)", r"\1Artifact ", card["type"])      # the line a page shows
                     card["power"], card["toughness"] = str(b["power"]), str(b["toughness"])
                     card["keywords"] = list(dict.fromkeys((card.get("keywords") or []) + list(b.get("keywords") or [])))
                     p.card = card
