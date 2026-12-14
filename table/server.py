@@ -473,6 +473,8 @@ def aim_refusal(seat_name: str, slot: dict, owner, p, ward: bool = True) -> str 
         return f"{owner.shown(p)} is {slot['not_kinds'][0].lower()}: that can't be aimed at it"
     if slot.get("power_min") is not None and owner.stats(p)[0] < slot["power_min"]:
         return f"{owner.shown(p)} has power {owner.stats(p)[0]}: this needs {slot['power_min']} or more"
+    if slot.get("tapped") and not p.tapped:
+        return f"{owner.shown(p)} isn't tapped"
     if slot.get("attacking") and not any(e.get("ref") == f"#{p.id}" and e.get("attacker") == owner.name for e in COMBAT["pending"] + COMBAT["hits"]):
         return f"{owner.shown(p)} isn't attacking"
     if slot.get("in_combat") and not in_combat(owner, p):

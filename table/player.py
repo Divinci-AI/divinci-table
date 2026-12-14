@@ -292,6 +292,8 @@ SHAPES = [
     ("destroy", re.compile(r"Destroy target creature with power (\d+) or greater", re.I), "any", ("Creature",), False),
     ("destroy", re.compile(r"Destroy target nonartifact creature", re.I), "any", ("Creature",), False),
     ("destroy", re.compile(r"Destroy target creature", re.I), "any", ("Creature",), False),
+    # U.S.S. Excelsior: only a creature that is tapped, when named and again when it resolves (the slot's "tapped")
+    ("destroy", re.compile(r"Destroy target tapped creature(?: an opponent controls)?", re.I), "any", ("Creature",), False),
     ("destroy", re.compile(r"Destroy target artifact or enchantment", re.I), "any", ("Artifact", "Enchantment"), False),
     ("destroy", re.compile(r"Destroy target artifact", re.I), "any", ("Artifact",), False),
     ("exile", re.compile(r"Exile target creature or Spacecraft", re.I), "any", ("Creature", "Spacecraft"), False),
@@ -702,6 +704,8 @@ def card_slots(card: dict, mode_text: str | None = None) -> list[dict]:
         slot["power_min"] = int(m.group(1))
     if "nonartifact" in m.group(0).lower():
         slot["not_kinds"] = ["Artifact"]
+    if kind == "destroy" and "tapped creature" in m.group(0).lower():
+        slot["tapped"], slot["label"] = True, "destroy (a tapped creature)"
     if "target attacking creature" in text:
         slot["attacking"] = True
     if "target attacking or blocking creature" in text:
@@ -2810,6 +2814,8 @@ class VirtualPlayer:
             x = len(kinds_)
             return [f"X is {x} ({', '.join(sorted(kinds_)) or 'no creature types'})."] + (owner.deal_damage(p, x, source=who) if x else [f"{who} deals no damage."])
         if kind == "destroy":
+            if "tapped creature" in m.group(0).lower() and not p.tapped:      # untapped since it was named: no longer a legal target
+                return [f"{name} isn't tapped: it isn't a legal target, so nothing happens."]
             if "Indestructible" in owner.kws(p):
                 return [f"{name} is indestructible."]
             said = owner.move(f"#{p.id}", "graveyard", destroy=True, cause="destroy")
