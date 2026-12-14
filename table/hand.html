@@ -1022,8 +1022,8 @@ function slotsHtml(slots, key) {
   if (!slots || !slots.length) return "";
   peekKnow();
   const memo = (sl, i) => `${key}|${i}|${sl.card || sl.label}`;
-  return `<div class="slots">` + slots.map((sl, i) => `<label>${esc(sl.label || "target")}${sl.optional ? " (optional)" : ""}
-    <span class="peeksel"><select data-slot="${esc(key)}" data-sloti="${i}" data-memo="${esc(memo(sl, i))}" data-peeksel>${sl.optional ? '<option value="">(none)</option>' : sl.hostile ? '<option value="">(choose a target)</option>' : ""}${(sl.options || []).map(o => `<option value="${esc(optValue(o))}" ${slotPicks[memo(sl, i)] === optValue(o) ? "selected" : ""} data-peek="${esc(optCardName(o, null))}">${esc(o.label)}${wardTag(wardOpt(optValue(o)))}</option>`).join("")}</select>${(sl.options || []).some(o => optCardName(o, null)) && window.CardArt && CardArt.selBtn ? CardArt.selBtn() : ""}</span></label>${wardMissing(sl)}`).join("") + `</div>`;
+  return `<div class="slots">` + slots.map((sl, i) => `<label>${esc(sl.label || "target")}${sl.optional && !sl.must ? " (optional)" : ""}
+    <span class="peeksel"><select data-slot="${esc(key)}" data-sloti="${i}" data-memo="${esc(memo(sl, i))}" data-peeksel>${sl.must && (sl.options || []).length ? '<option value="">(choose when it enters)</option>' : sl.optional ? '<option value="">(none)</option>' : sl.hostile ? '<option value="">(choose a target)</option>' : ""}${(sl.options || []).map(o => `<option value="${esc(optValue(o))}" ${slotPicks[memo(sl, i)] === optValue(o) ? "selected" : ""} data-peek="${esc(optCardName(o, null))}">${esc(o.label)}${wardTag(wardOpt(optValue(o)))}</option>`).join("")}</select>${(sl.options || []).some(o => optCardName(o, null)) && window.CardArt && CardArt.selBtn ? CardArt.selBtn() : ""}</span></label>${wardMissing(sl)}`).join("") + `</div>`;
 }
 function slotsReady(slots) { return (slots || []).every(sl => sl.optional || (sl.options || []).length); }
 const slotPicks = {};                                 // what was chosen in each target list, kept when the page redraws it

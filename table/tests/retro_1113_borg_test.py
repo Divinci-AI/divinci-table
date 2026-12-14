@@ -12,10 +12,8 @@ E3  Borg Cube ({5}{W}{B} Artifact — Spacecraft 6/6): "Affinity for artifact cr
         and the card as printed (it goes to its OWNER's graveyard as itself);
       * only a creature CARD: a Spacecraft that was a creature because of its charge counters is an artifact card in exile, never assimilated;
       * Affinity for artifact creatures: {1} less for each one its caster controls.
-    Siblings in the set NOT done here (they assimilate from a graveyard, a library or the battlefield, or need "exile target opponent's
-    graveyard"): The Borg Queen, Borg Queen Perfection Manifest, Gift of Perfection, Assimilate the Wounded, Death Is Irrelevant, The Best of
-    Both Worlds, Assimilation Assessor (its attack trigger's sentence IS the Cube's and is known; its enters trigger is not, so nothing is
-    ever exiled with it). They are by hand as before, and the helper they need (VirtualPlayer.assimilate) now exists.
+    Siblings that assimilate from a graveyard or a library, and Assimilation Assessor's enters trigger, came with retro 2026-12-14
+    (retro_1214_cards_test.py). Gift of Perfection, Assimilate the Wounded, Death Is Irrelevant and The Best of Both Worlds are not covered here.
 
 E4  Targ Wrangler: "Menace. At the beginning of your end step, if this creature attacked this turn, sacrifice a nonland permanent."
     Both were already in the engine; this pins them: the condition, the choice (any nonland permanent, never a land; settled without asking
@@ -163,7 +161,7 @@ def engine_cube():
     check(me.auto_discount(c) == n_art and n_art >= 1, f"Affinity for artifact creatures: {{1}} less for each artifact creature I control ({n_art} here: a Spacecraft below its charge and an Equipment do not count)", (me.auto_discount(c), [(q.name, q.types) for q in me.battlefield]))
     line = next(l for l in CARDS[CUBE]["text"].split("\n") if "enters or attacks" in l).split(", ", 1)[1]
     check(me.can_run(line, CUBE), "the runner knows the whole trigger")
-    check(not me.can_run("Assimilate target creature card from an opponent's graveyard."), "an assimilate from a graveyard is NOT claimed (the Borg Queen: still by hand)")
+    check(me.can_run("Assimilate target creature card from an opponent's graveyard."), "an assimilate from a graveyard is run too (the Borg Queen, since retro 2026-12-14)")
 
 
 def engine_targ():
