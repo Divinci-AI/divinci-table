@@ -194,21 +194,18 @@ def note_every_instance():
 
 def note_artifact_twin():
     """Conquest Mission ("Whenever a nontoken artifact you control enters, put a quest counter on this enchantment. Create a 1/1
-    colorless Borg artifact creature token. If … six …"): the artifact twin of the quest trigger — no runner, so one note per artifact,
-    and not for an artifact TOKEN (the card names nontoken)."""
+    colorless Borg artifact creature token. If … six …"): the artifact twin of the quest trigger. Since retro 2026-12-17 the table runs it
+    (retro_1217_test), so an artifact makes the counter and the token and leaves no note; an artifact TOKEN still does nothing."""
     v = seat(M, 4)
     conq = player.Perm(card("Conquest Mission"), sick=False)
     v.battlefield.append(conq)
+    borgs = lambda: sum(1 for p in v.battlefield if p.token and p.name.startswith("Borg"))
     said = put_it(v, "Sickbay")                         # a nontoken artifact
-    todo = list(v.todo)
-    check(len(todo) == 1 and "Conquest Mission" in todo[0] and "Sickbay" in todo[0] and "quest counter" in todo[0],
-          "a nontoken artifact entering: ONE note, Conquest Mission's own trigger quoted", (said, todo))
-    v.todo.clear()
+    check(not v.todo and conq.quest == 1 and borgs() == 1, "a nontoken artifact entering: Conquest Mission runs, nothing is noted", (said, v.todo))
     said = put_it(v, "Sickbay")
-    check("(instance 2)" in " ".join(v.todo), "a second artifact: the second instance is noted too, numbered", v.todo)
-    v.todo.clear()
+    check(not v.todo and conq.quest == 2 and borgs() == 2, "a second artifact: again", (v.todo, conq.quest, borgs()))
     v.artifact_token("Treasure")                        # an artifact TOKEN: not what the card names
-    check(not v.todo, "…an artifact TOKEN entering is not the 'nontoken artifact' the card names: nothing is noted", v.todo)
+    check(not v.todo and conq.quest == 2 and borgs() == 2, "…an artifact TOKEN entering is not the 'nontoken artifact' the card names: nothing happens", (v.todo, conq.quest))
     v.todo.clear()
 
 

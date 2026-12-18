@@ -497,6 +497,10 @@ DIED_THIS_TURN = [False]                    # "if a creature died this turn" (Pl
 DEATH_TICK = [1]                            # moves on each turn: "this ability triggers only once each turn"
 MANUAL_ZONES = ("hand", "battlefield", "graveyard", "exile", "library-top", "library-bottom")      # a person's manual moves (T10)
 COUNTER_KINDS = {"+1/+1": "counters", "charge": "charge", "quest": "quest", "lore": "lore", "stun": "stun", "promotion": "promo", "loyalty": "counters", "finality": "finality"}
+# (retro 2026-12-17) Conquest Mission: a nontoken artifact of yours enters, so a quest counter goes on the enchantment and a 1/1 Borg artifact
+# creature token is created (two once it has the number of quest counters its text names, counting the one just put on). Run by creature_entered.
+CONQUEST_TRIGGER = re.compile(r"Whenever a nontoken artifact you control enters, put a quest counter on this \w+\. Create a (\d+)/(\d+) colorless ([\w ]+?) "
+                              r"artifact creature token\. If this \w+ has (\w+) or more quest counters on it, create two of those tokens instead\.?")
 # (retro 2026-11-22, Support Mission) Its trigger — the one creature-enter trigger the runner answers BY ITSELF, in creature_entered:
 # a quest counter on the enchantment, one +1/+1 (or two, from its threshold on) on the creature that entered. read twice by the same regex:
 # by the runner and by enter_todo, so a runner and its by-hand note can never disagree.
@@ -1421,6 +1425,18 @@ class VirtualPlayer:
                 n = 2 if q.quest >= num(m.group(1)) else 1
                 p.counters += n
                 said.append(f"{q.name} gets a quest counter ({q.quest}); {self.shown(p)} gets {'a +1/+1 counter' if n == 1 else 'two +1/+1 counters'}.")
+            m = CONQUEST_TRIGGER.search(t)
+            if m and not probing() and not p.token and not p.face_down and "Artifact" in (p.card.get("types") or []) and p in self.battlefield:
+                q.quest += 1
+                power, toughness, kind = m.group(1), m.group(2), m.group(3)
+                n = 2 if q.quest >= num(m.group(4)) else 1
+                said.append(f"{q.name} gets a quest counter ({q.quest}); I create {'a' if n == 1 else 'two'} {power}/{toughness} {kind} artifact creature token{'s' if n > 1 else ''}.")
+                for _ in range(n):
+                    tok = {"name": f"{kind} token", "type": f"Token Artifact Creature — {kind}", "types": ["Artifact", "Creature"], "subtypes": kind.split(),
+                           "power": power, "toughness": toughness, "text": "", "keywords": []}
+                    t_ = Perm(tok, token=True)
+                    self.battlefield.append(t_)
+                    said += self.creature_entered(t_)      # a token is not "nontoken", so this cannot call itself for ever
         return said + self.enter_todo(p)
 
     def _become_copy(self, p: Perm, owner, x: Perm) -> list[str]:
@@ -1509,6 +1525,8 @@ class VirtualPlayer:
                                   or (cond == "a creature you control enters" and low == "you gain 1 life")
                                   or (cond == "another creature you control enters" and low == "it gets +1/+1 until end of turn")):
                     continue                                     # the runner's own shapes: done above, by themselves
+                if artifact_ and CONQUEST_TRIGGER.fullmatch(line):
+                    continue                                     # done above, by itself
                 key = (q.name, eff_p)
                 n = self.__dict__.setdefault("_enter_todo", {}).get(key, 0) + 1
                 self.__dict__["_enter_todo"][key] = n
@@ -1784,7 +1802,9 @@ class VirtualPlayer:
                 self.todo += [f"{p.name}: {x}" for x in left]
         for c in self.graveyard:
             m = re.search(r"Whenever you face a dilemma, ([^\n]+)", c.get("text") or "")
-            if m:
+            # only a card whose trigger says it works from the graveyard (Gabriel Lorca). Elim Garak and Obsidian Order Operative do nothing there,
+            # and a "By hand" note for them told players to take life they should not (draft night 2026-12-17).
+            if m and "this card from your graveyard" in m.group(1):
                 self.todo.append(f"{c['name']} (in your graveyard): {re.sub(r'\s*\([^)]*\)', '', m.group(1))}")
         return said
 
@@ -4195,6 +4215,7 @@ class VirtualPlayer:
         self.land_played = True
         said = f"I play {c['name']}" + (" from exile" if from_exile else "") + (f", paying {paid} life." if paid else ", tapped." if p.tapped else ".")
         more = self.land_enters(p, decided=True)           # its own "When this land enters …" (R10: the same for every way a land arrives)
+        more += self.creature_entered(p)                   # an artifact land is a nontoken artifact entering (Conquest Mission)
         more += self.land_entered(p, play=True)            # Landfall, in the cards' own words (the second-resolution riders count per turn)
         return " ".join([said, *more]) if more else said
 
@@ -5653,11 +5674,11 @@ def _manual(cls):
         self.rng.shuffle(self.library)
         said = [f"I search my library for {c['name'] if to == 'battlefield' or 'Basic' in (c.get('supertypes') or []) else 'a card'}, "
                 f"put it {'onto the battlefield' + (' tapped' if tapped else '') if to == 'battlefield' else 'into my hand'}, and shuffle."]
-        if entered is not None and entered.is_("Land"):
-            said += self.land_entered(entered)         # a land entering, however it got there
-        elif entered is not None:
+        if entered is not None:
             said += self.creature_entered(entered)     # its seat's "… you control enters" triggers, however it got there (a Spacecraft's extra
-                                                       # charge is inside it, as before)
+                                                       # charge is inside it; an artifact land counts for Conquest Mission)
+            if entered.is_("Land"):
+                said += self.land_entered(entered)     # a land entering, however it got there
         return said
 
     # ── library and zone tools the brain drives by hand (Brainstorm, Ponder, ninjutsu, blink) ──

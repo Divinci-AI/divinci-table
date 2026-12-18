@@ -3632,8 +3632,9 @@ def _phase_public0() -> dict:
                 "order": turn_order(), "waiting": list(PRIORITY["seats"]) if is_open else [],
                 "seconds_left": round(max(0.0, left), 1), "ai": list(VPS),
                 "windows": WINDOWS["on"], "window_secs": args.priority_window, "hold": HOLD["on"],
-                **({"back_request": {"by": BACK_REQ.get("by"), "to": BACK_REQ.get("to")}} if BACK_REQ and time.time() - BACK_REQ.get("at", 0) < 180 else {}),
+                **({"back_request": {k: BACK_REQ.get(k) for k in ("by", "to", "ev", "turn")}} if BACK_REQ and time.time() - BACK_REQ.get("at", 0) < 180 else {}),
                 **({"teams": dict(TEAMS)} if TEAMS else {}),
+                **({"back_points": back_points()} if PHASE["player"] in PILOTS and not GAME_OVER.get("over") else {}),
                 **({"game_over": True, "winner": GAME_OVER.get("winner"), "finish": list(GAME_OVER.get("order") or [])}
                    if GAME_OVER.get("over") else {}),
                 "open_questions": sum(1 for t in TODOS if t.get("kind") == "question" and not t["done"]),
@@ -3920,7 +3921,8 @@ def rewind_mark(ev: dict):
                 return
             if PHASE["step"] > 0 and not PHASE.get("begun") and PHASE["player"] in VPS:
                 return                                 # a virtual seat's begin walking to main 1 before its untap/draw has run: not a resting point
-            REWIND.append({"player": PHASE["player"], "step": PHASE["step"], "ev": ev["id"], "blob": pickle.dumps(_rewind_state())})
+            REWIND.append({"player": PHASE["player"], "step": PHASE["step"], "ev": ev["id"], "turn": getattr(VPS.get(PHASE["player"]), "turn", None),
+                           "blob": pickle.dumps(_rewind_state())})
     except Exception as e:                            # noqa: BLE001 — a rewind point must never stop the game
         print(f"rewind mark failed: {e}", file=sys.stderr, flush=True)
 
@@ -3970,7 +3972,23 @@ def host_fixes_after(t: dict) -> list:
     return [f for f in HOST_FIXES if f["ev"] > t["ev"] and not any(lo < f["ev"] <= hi for lo, hi in VOID)]
 
 
-def rewind_target(force_fixes: bool = False) -> tuple[dict | None, str | None]:
+def auto_begin_untap(m: dict) -> bool:
+    """A pilot's untap with auto-begin on: restoring it would begin the turn again at once (the same draw), so it is no place to stop."""
+    return m["step"] == 0 and m["player"] in PILOTS and args.pilot_auto_begin == "on"
+
+
+def back_points(limit: int = 12) -> list[dict]:
+    """(retro 2026-12-17) The steps BACK can be asked to go straight to, newest first: never a bot's turn or anything before one. Step names only."""
+    out = []
+    for m in reversed(list(REWIND)):
+        if is_bot(m["player"]) or len(out) >= limit:
+            break
+        if not auto_begin_untap(m):
+            out.append({"ev": m["ev"], "player": m["player"], "step": STEPS[m["step"]], "turn": m.get("turn")})
+    return out
+
+
+def rewind_target(force_fixes: bool = False, to: int | None = None) -> tuple[dict | None, str | None]:
     """(the point BACK returns to, or None and why). The start of this step if anything happened in it, else the start of the one before.
     Refused if that point is in a bot's turn, or a bot did anything since it (its moves are already made: undoing them is not ours)."""
     cur = PHASE.get("player")
@@ -3983,19 +4001,22 @@ def rewind_target(force_fixes: bool = False) -> tuple[dict | None, str | None]:
         moves = [e["id"] for e in EVENTS if e["type"] in ("say", "life") and e.get("action") != "back"
                  and not any(lo < e["id"] <= hi for lo, hi in VOID)]
     last = moves[-1] if moves else 0
-    if marks[-1]["ev"] < last:
+    if to is not None:                                # a chosen point (back_points): every check below still applies to it
+        i = max((k for k, m in enumerate(marks) if m["ev"] == to and not auto_begin_untap(m)), default=None)
+        if i is None:
+            return None, "that point is gone (the table keeps the last 30 steps)"
+    elif marks[-1]["ev"] < last:
         # something happened since the last saved point: back to the start of the step that action began in. An action's own steps (a block
         # that walks combat on to its damage) come AFTER its first events, so the action's START is the cut, not its last line.
         start = max((a for a in ACT_STARTS if a < last), default=last - 1)
         i = max((k for k, m in enumerate(marks) if m["ev"] <= start), default=-1)
     else:
         i = len(marks) - 2                             # nothing since the last saved point: one step further back
-    landed = redone_since_back(marks)
+    landed = redone_since_back(marks) if to is None else None
     if landed is not None:
         i = min(i, landed - 1)
-    # A pilot's untap with auto-begin on: restoring it would begin the turn again at once (the same draw), so it is no place to stop:
-    # the point before it (the previous player's last step) is where the turn can really be taken back to.
-    while i >= 0 and marks[i]["step"] == 0 and marks[i]["player"] in PILOTS and args.pilot_auto_begin == "on":
+    # Past a pilot's own untap (auto_begin_untap): the previous player's last step is where the turn can really be taken back to.
+    while i >= 0 and auto_begin_untap(marks[i]):
         i -= 1
     if i < 0:
         return None, "there is no earlier saved point (the table keeps the last 30 steps)"
@@ -7717,14 +7738,20 @@ class H(BaseHTTPRequestHandler):
                     next((n for n in persons() if n.lower() == str(b.get("by", "")).lower()), None) if not STRICT_SEATS else None)
                 host_ = self._is_local() or self._brain_ok()
                 with PHASE_LOCK:
-                    t_, why_ = rewind_target(force_fixes=host_ and bool(b.get("force")))
+                    to_ev = BACK_REQ.get("ev") if self.path.endswith("/confirm") else b.get("to")   # the point asked for is the point confirmed
+                    if to_ev is not None and not isinstance(to_ev, int):
+                        return self._send(400, {**phase_public(), "error": "to is a point's number (back_points)"})
+                    t_, why_ = rewind_target(force_fixes=host_ and bool(b.get("force")), to=to_ev)
+                    if self.path.endswith("/confirm"):
+                        if not BACK_REQ:
+                            return self._send(409, {**phase_public(), "error": "nobody has asked to go back"})
+                        if b.get("to") is not None and b.get("to") != BACK_REQ.get("ev"):   # asked again since this page was drawn
+                            return self._send(409, {**phase_public(), "error": f"the request has changed: it is now {BACK_REQ.get('to')}. Look again, then confirm"})
                     if t_ is None:
                         return self._send(409, {**phase_public(), "error": why_})
                     to_ = f"{t_['player']}, {STEPS[t_['step']]}"
                     if self.path.endswith("/confirm"):
                         req_ = dict(BACK_REQ)
-                        if not req_:
-                            return self._send(409, {**phase_public(), "error": "nobody has asked to go back"})
                         if not (host_ or (who_ and who_ != req_["by"])):
                             return self._send(403, {**phase_public(), "error": f"another person at the table confirms {req_['by']}'s BACK, not {who_ or 'an unseated device'}"})
                         code, out = rewind_to(t_, f"{req_['by']}, confirmed by {who_ or 'the host'}")
@@ -7736,9 +7763,9 @@ class H(BaseHTTPRequestHandler):
                         return self._send(code, out)
                     if not who_:
                         return self._send(403, {**phase_public(), "error": "only a person seated at this table can ask to go back (with their seat key)"})
-                    BACK_REQ.update(by=who_, at=time.time(), to=to_)
+                    BACK_REQ.update(by=who_, at=time.time(), to=to_, ev=t_["ev"], turn=t_.get("turn"))
                 emit("attention", kind="back-request", text=f"{who_} asks to go back to {to_}. {', '.join(others_)}: confirm on your page.", by=who_, to=to_)
-                return self._send(202, {**phase_public(), "back_request": {"by": who_, "to": to_, "confirm_by": others_}})
+                return self._send(202, {**phase_public(), "back_request": {"by": who_, "to": to_, "ev": t_["ev"], "turn": t_.get("turn"), "confirm_by": others_}})
             if self.path == "/api/phase/back":             # BACK: a NEXT pressed too soon
                 if self._restricted_room():                # a remote room: not a table-wide override any seated key may use
                     with PHASE_LOCK:
@@ -9337,6 +9364,12 @@ class H(BaseHTTPRequestHandler):
                         NOTED.add((v_.name, t_, v_.turn))
                         emit("table-note", seat=v_.name, text=f"By hand: {t_}")
                 v_.todo.clear()
+            # (retro 2026-12-17) main 1 was announced before the turn counted as begun, so no point was saved there and BACK from combat went to
+            # the turn before, past this seat's untap. Saved here, once the turn's own effects (a chapter, an upkeep trigger) have run.
+            if action == "begin" and PHASE.get("player") == VP.name and PHASE.get("begun") and PHASE["step"] > 0:
+                with EV_LOCK:
+                    at_ = _ev_id[0]
+                rewind_mark({"id": at_})
             if MULL["on"]:
                 private["mulligan"] = mull_private(VP.name)
             pc_ = VPS[VP.name].__dict__.get("pending_choices")

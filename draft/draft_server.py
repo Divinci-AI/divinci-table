@@ -55,6 +55,7 @@ import os
 import random
 import re
 import secrets
+import shutil
 import threading
 import time
 import urllib.parse
@@ -651,10 +652,12 @@ class Draft:
             return None
 
     def _persist(self) -> None:
-        st = LIVE / "draft-state.json"
-        st.touch(mode=0o600)
-        st.write_text(json.dumps({"seed": self.seed, "history": self.history,
-                                  "pending": {str(k): v for k, v in self.pending.items()}}))
+        # written beside and renamed over: a disk that fills part way (draft night 2026-12-17) leaves the last good save, not half a file
+        st, tmp = LIVE / "draft-state.json", LIVE / "draft-state.json.tmp"
+        tmp.touch(mode=0o600)
+        tmp.write_text(json.dumps({"seed": self.seed, "history": self.history,
+                                   "pending": {str(k): v for k, v in self.pending.items()}}))
+        os.replace(tmp, st)
 
     def restore(self, path: Path) -> None:
         data = json.loads(path.read_text())
@@ -1126,6 +1129,16 @@ def watch_tables(dr: Draft, every: float = 4.0, fetch=fetch_table) -> threading.
     return t
 
 
+MIN_FREE_MB = 1024
+
+
+def disk_refusal(path: Path, need_mb: int = MIN_FREE_MB) -> str | None:
+    """Why a draft should not start on this disk: under `need_mb` free where its saves go (a night ran out mid-draft, 2026-12-17)."""
+    free = shutil.disk_usage(path).free // (1024 * 1024)
+    return None if free >= need_mb else (f"only {free} MB free on the disk that holds {path}; a draft wants {need_mb} MB. "
+                                         "Free some space, or set DRAFT_MIN_FREE_MB to go on anyway.")
+
+
 def make_handler(dr: Draft):
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -1321,6 +1334,9 @@ if __name__ == "__main__":
     if a.bot:
         print(f"bots draft for: {', '.join(make_bots(a.bot)) or '(no such seat)'}", flush=True)
     LIVE.mkdir(exist_ok=True)
+    refusal = disk_refusal(LIVE, int(os.environ.get("DRAFT_MIN_FREE_MB") or MIN_FREE_MB))
+    if refusal:
+        raise SystemExit(refusal)
     links = LIVE / "draft-links.txt"
     state = LIVE / "draft-state.json"
     if a.keep and state.exists():

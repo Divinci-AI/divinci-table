@@ -37,6 +37,7 @@
     padding:6px 8px;padding-bottom:calc(6px + env(safe-area-inset-bottom,0px));background:rgba(10,12,16,.96);border-top:1px solid #3a3f4a;
     box-shadow:0 -2px 12px rgba(0,0,0,.45);font:600 13px system-ui,-apple-system,sans-serif;color:#eee;white-space:nowrap}
   .tbs .grp{display:flex;gap:8px;align-items:center;flex-wrap:nowrap;overflow-x:auto;max-width:100%}
+  .tbs .grp.backs{flex-basis:100%;flex-wrap:wrap;justify-content:center;overflow:visible;max-height:40vh;overflow-y:auto}
   .tbs .mana{gap:5px}.tbs .mp{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;border-radius:50%;font:800 11px system-ui;
     color:#111;border:1px solid #0008}.tbs .mp.W{background:#f4efc9}.tbs .mp.U{background:#3a8fe0;color:#fff}.tbs .mp.B{background:#5b4a63;color:#fff}
   .tbs .mp.R{background:#e0523a;color:#fff}.tbs .mp.G{background:#3f9d52;color:#fff}.tbs .mp.C{background:#9aa3ab}
@@ -96,6 +97,7 @@
       let r;
       if (kind === "more") { stripMore = !stripMore; stripDraw(); return; }
       if (kind === "auto") { cycleAuto(); return; }
+      if (kind === "backmenu") { backMenu = !backMenu; stripDraw(); return; }
       if (kind === "concede") { concedeAsk = true; stripDraw(); return; }
       if (kind === "concede-no") { concedeAsk = false; stripDraw(); return; }
       if (kind === "concede-yes") {                            // say it, then your own life to 0: the table counts a player at 0 as out
@@ -122,7 +124,13 @@
         if (r && r.status === 202) { const d = await r.json().catch(() => ({})); const q = d.back_request || {};
           say2(`asked to go back to ${q.to || "the last step"}: waiting for ${(q.confirm_by || []).join(" or ") || "the other player"} to confirm`); return; }
       }
-      else if (kind === "backok") r = await post("/api/phase/back/confirm", { by: me2 });
+      else if (kind === "backto") {                              // straight to a chosen step (retro 2026-12-17)
+        backMenu = false;
+        r = await post("/api/phase/back", { by: me2 || p.player || "stage", to: +backEv });
+        if (r && r.status === 202) { const d = await r.json().catch(() => ({})); const q = d.back_request || {};
+          say2(`asked to go back to ${q.to || "that step"}: waiting for ${(q.confirm_by || []).join(" or ") || "the other player"} to confirm`); return; }
+      }
+      else if (kind === "backok") r = await post("/api/phase/back/confirm", { by: me2, to: (p.back_request || {}).ev });
       else if (kind === "begin") {                                         // a virtual-deck seat starts its turn (untap, upkeep, draw)
         r = await post("/api/brain/begin", { seat: me2 });
         if (r && r.status === 409) { const d = await r.json().catch(() => ({})); say2(d.error || "waiting on passes"); stripPoll(); return; }
@@ -175,16 +183,18 @@
     const narrow = matchMedia("(max-width:520px)").matches, full = !narrow || stripMore;
     const lifeGrp = myLife === null ? "" : `<span class="grp" title="your life: only you change it">♥ <b>${E(myLife)}</b>` +
       (full ? [-5, -1, 1, 5].map(d => `<button class="q" data-s="life" data-d="${d}">${d > 0 ? "+" : "−"}${Math.abs(d)}</button>`).join("") : "") + `</span>`;
-    strip.innerHTML = lifeGrp + manaGrp + `<span class="grp"><span>${narrow && p.player && p.player === me2 ? "" : `<b>${E(p.player || "—")}</b> · `}${E((here === "/hand" && !p.player ? "" : p.step) || "not started")}</span>${full ? `<span>${dots}</span>` : ""}` +
+    const backRow = full && backMenu ? `<span class="grp backs">` + (p.back_points || []).map(b => `<button class="q" data-s="backto" data-ev="${E(b.ev)}">↶ ${E(b.player)}${b.turn ? " turn " + E(b.turn) : ""}: ${E(b.step)}</button>`).join("") + `</span>` : "";
+    strip.innerHTML = backRow + lifeGrp + manaGrp + `<span class="grp"><span>${narrow && p.player && p.player === me2 ? "" : `<b>${E(p.player || "—")}</b> · `}${E((here === "/hand" && !p.player ? "" : p.step) || "not started")}</span>${full ? `<span>${dots}</span>` : ""}` +
       (waiting ? `<span class="w">${E(p.waiting.join(", "))} may respond… ${Math.ceil(p.seconds_left)}s</span>` : "") +
       (p.hold ? `<span class="w">⏸ on hold</span>` : "") +
-      (p.back_request && me2 && p.back_request.by !== me2 ? `<button data-s="backok" title="${E(p.back_request.by)} asked to go back">↶ Confirm BACK to ${E(p.back_request.to)} (${E(p.back_request.by)} asked)</button>` : "") +
+      (p.back_request && me2 && p.back_request.by !== me2 ? `<button data-s="backok" title="${E(p.back_request.by)} asked to go back">↶ Confirm BACK to ${p.back_request.turn ? "turn " + E(p.back_request.turn) + ": " : ""}${E(p.back_request.to)} (${E(p.back_request.by)} asked)</button>` : "") +
       (p.open_questions ? `<span class="w">❓ ${p.open_questions}</span>` : "") +
       (stripMsg && Date.now() < stripMsgT ? `<span class="m">${E(stripMsg)}</span>` : "") +
       (full && me2 ? `<button class="q" data-s="auto" title="press Pass for you in other players' steps (click to change)">🤖 ${AUTO_LABEL[autoMode()].replace("auto-pass: ", "")}</button>` : "") +
       (full ? `<button class="q" data-s="hold" title="freeze NEXT while the table sorts something out">${p.hold ? "▶ release" : "⏸"}</button>` +
       `<button class="q" data-s="win" title="step timeouts on or off">⏱ ${p.windows === false ? "off" : (p.window_secs || "") + "s"}</button>` +
-      (p.player ? `<button class="q" data-s="back" title="back a step">◂</button>` : "") : "") + main +
+      (p.player ? `<button class="q" data-s="back" title="back a step">◂</button>` : "") +
+      ((p.back_points || []).length > 1 ? `<button class="q" data-s="backmenu" title="back to a step you choose" aria-expanded="${backMenu}">◂◂</button>` : "") : "") + main +
       (narrow ? `<button class="q" data-s="more" aria-expanded="${stripMore}" title="${stripMore ? "fewer" : "more"} controls">${stripMore ? "▾" : "⋯"}</button>` : "") + `</span>` +
       (full && me2 && p.player && myLife !== null && myLife > 0 ? (concedeAsk ? `<span class="grp"><span class="w">Concede the game?</span><button data-s="concede-yes" style="background:#a33;color:#fff;border-color:#a33">Yes, concede</button><button class="q" data-s="concede-no">No</button></span>`
         : `<button class="q" data-s="concede" title="forfeit this game (asks first)">🏳 Concede</button>`) : "");
@@ -223,7 +233,7 @@
     if (autoAt && !(e.target.closest && e.target.closest('[data-s="auto"]'))) { clearTimeout(autoT); autoAt = 0; say2("auto-pass held: pass when you're ready"); }
   }, true);
   addEventListener("keydown", () => { if (autoAt) { clearTimeout(autoT); autoAt = 0; say2("auto-pass held: pass when you're ready"); } }, true);
-  let MANA = null, lifeDelta = 0, concedeAsk = false, stripMore = false, lastHud = -1;
+  let MANA = null, lifeDelta = 0, concedeAsk = false, backMenu = false, backEv = null, stripMore = false, lastHud = -1;
   async function stripPoll() {
     try { PI = await (await fetch("/api/phase", { cache: "no-store" })).json(); } catch { PI = null; }
     try { window.__tbLife = await (await fetch("/api/life", { cache: "no-store" })).json(); window.__tbActive = (PI && PI.player) || ""; } catch {}
@@ -239,7 +249,7 @@
     if (here === "/stage") return;                                     // the stage page has its own, fuller one
     strip = document.createElement("div"); strip.className = "tbs"; strip.style.display = "none";
     strip.setAttribute("role", "toolbar"); strip.setAttribute("aria-label", "stage manager");
-    strip.addEventListener("click", e => { const b = e.target.closest("[data-s]"); if (b && !b.disabled) { lifeDelta = b.dataset.d; stripAct(b.dataset.s); } });
+    strip.addEventListener("click", e => { const b = e.target.closest("[data-s]"); if (b && !b.disabled) { lifeDelta = b.dataset.d; backEv = b.dataset.ev; stripAct(b.dataset.s); } });
     document.body.appendChild(strip);
     stripPoll(); setInterval(stripPoll, 1500);
   }

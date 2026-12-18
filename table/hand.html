@@ -60,7 +60,7 @@ select{padding:7px;border-radius:8px;background:#071820;color:var(--ink);border:
   border:1px solid #d9b46a;border-radius:12px;padding:10px 14px;box-shadow:0 10px 30px #000c;font-weight:600}
 #handtoast button{margin-left:10px;min-height:40px}
 /* (B2) a choice or a surveil the table is waiting on is never painted under the cast panel or the fan */
-#choicepanel,#effpanel,#mullpanel,#heldbox,#alert{position:relative;z-index:360}
+#choicepanel,#effpanel,#mullpanel,#heldbox,#alert{position:relative;z-index:470}
 #heldbox.asked{position:fixed;top:64px;left:50%;transform:translateX(-50%);width:min(560px,94vw);z-index:9650;filter:drop-shadow(0 10px 24px #000c)}
 .paypiles{margin:4px 0 8px;padding:8px;border-radius:10px;background:#ffffff08;box-shadow:inset 0 0 0 1px var(--line)}
 .payg{display:flex;align-items:center;gap:8px;min-height:48px}.payg .payn{flex:1;min-width:0}.payg button{width:48px;min-height:44px;font-size:22px;padding:0;margin:0}.payk{min-width:1.6em;text-align:center;font:800 18px ui-monospace,Menlo,monospace}
@@ -135,6 +135,7 @@ button.big{min-height:52px;font-size:17px}
 /* Arena-style on a wide screen: the hand is fixed along the bottom, over the battlefield; cards peek up and rise when pointed at */
 @media (min-width:900px){
   #fanpanel{position:fixed!important;left:0;right:0;bottom:var(--hud-h,50px);height:calc(var(--fw,170px) * 1.05);z-index:300;pointer-events:none;margin:0!important}
+  #fanpanel:has(#fanact:not(:empty)){z-index:460}     /* a card's cast panel over the mat: the battle line (400) was painted across its second target list */
   #fanpanel h2{display:none}
   #fan{height:calc(var(--fw,170px) * 1.05)!important;margin-top:0!important;pointer-events:none}
   #fan .fc{pointer-events:auto;bottom:calc(var(--fw,170px) * -0.38)}
@@ -1254,6 +1255,7 @@ function drawMat() {
       return mcard(c.p, c.mine).replace('<div class="mc', `<div data-pos="${esc(k)}"${c.line ? ` data-bl="${c.line.role}"` : ""} style="${c.cw !== cw ? `--cw:${c.cw}px;` : ""}left:${x}px;top:${y}px${mv ? `;--bx:${mv.bx}px;--by:${mv.by}px;animation-delay:-${Math.round(now - mv.t0)}ms` : ""}" class="mc${lc}${mv ? " bl-move" : ""}`); }).join("") + badges.join("") + `</div>`;
   BL_PREV = seen;
   eqPaint();                                                     // (a redraw must not put out the lights of an equip in progress)
+  matPopRefresh();
 }
 // a pile: one draggable slot; collapsed, a click acts on its top card; the ×N badge spreads it out (and back)
 function pileHtml(c, W, H, ch) {
@@ -1295,6 +1297,19 @@ document.addEventListener("pointercancel", () => {             // the browser to
   if (d.gear && EQ.drag) eqDragEnd();
   if (d.moved) { d.el.classList.remove("drag"); matSig = ""; if (S) drawMat(); }
 });
+// (retro 2026-12-17) A card's menu is drawn once, at the click. Left open while the table moves on, it kept saying what was true then: an Equipment
+// "on" a creature that had since died. It is drawn again when your permanents change, and goes when its card does.
+const popState = () => JSON.stringify([S.permanents, PH && PH.player, PH && PH.step]);
+function matPopRefresh() {
+  const pop = $("matpop"); if (!pop || pop.style.display === "none" || !pop.dataset.pid || pop.dataset.state === popState()) return;
+  const el = document.querySelector(`.mc[data-mc="${pop.dataset.pid}"][data-mine="1"]`);
+  if (!el) { pop.style.display = "none"; delete pop.dataset.pid; return; }
+  if (pop.contains(document.activeElement) && document.activeElement.tagName === "SELECT") return;     // a list is open: after it closes
+  const which = s => JSON.stringify({ ...s.dataset }), chosen = new Map([...pop.querySelectorAll("select")].map(s => [which(s), s.value]));
+  matPopup(el);
+  // what was chosen stays chosen; if it is gone, nothing is chosen rather than whatever is now first (a sacrifice picked for you)
+  for (const s of pop.querySelectorAll("select")) if (chosen.has(which(s))) s.value = chosen.get(which(s));
+}
 function matPopup(el, ev) {
   const p = (S.permanents || []).find(x => String(x.id) === el.dataset.mc); if (!p) return;
   const myTurn = !!(PH && PH.player === S.seat), ready = myTurn && canAttack(p);
@@ -1314,6 +1329,7 @@ function matPopup(el, ev) {
     (p.by_hand && p.by_hand.length ? `<div class="note" title="the table doesn't do this: do it by hand">By hand: ${esc(p.by_hand.join(" · "))}</div>` : "") +
     (!p.face_down && window.CardArt && CardArt.has(p.name) ? `<button data-zoom="${esc(p.name)}" data-zid="${p.id}">🔍 Read it</button>` : "");
   pop.style.display = "block";
+  pop.dataset.pid = p.id; pop.dataset.state = popState();
   const r = el.getBoundingClientRect();
   pop.style.left = Math.max(8, Math.min(r.left, innerWidth - pop.offsetWidth - 8)) + "px";
   { const cs = getComputedStyle(document.documentElement), tb = parseInt(cs.getPropertyValue("--tb-h")) || 52, hud = parseInt(cs.getPropertyValue("--hud-h")) || 50, ph = pop.offsetHeight;
@@ -1542,7 +1558,7 @@ document.body.addEventListener("click", async e => {
       if (mp.tapped && inPool) return poolUndo(mp); }
     if (mp && isManaSrc(mp) && /\bLand\b/.test(mp.type || "") && !abilityList(mp).length) {
       if (!mp.tapped) { const cols = colorsOf(mp); if (cols.length === 1) return poolTap(mp, cols[0]);
-        const pop = $("matpop"); pop.innerHTML = `<div class="nm">${esc(mp.name)}: add which mana?</div>` + cols.map(c => `<button data-mpool="${mp.id}" data-color="${c}">${c}</button>`).join("");
+        const pop = $("matpop"); delete pop.dataset.pid; pop.innerHTML = `<div class="nm">${esc(mp.name)}: add which mana?</div>` + cols.map(c => `<button data-mpool="${mp.id}" data-color="${c}">${c}</button>`).join("");
         pop.style.display = "block"; const r = mc.getBoundingClientRect(); pop.style.left = Math.max(8, Math.min(r.left, innerWidth - 270)) + "px"; pop.style.top = Math.max(60, r.top - 80) + "px"; return; } } }
   if (d.mpoolundo !== undefined) { const mp = (S.permanents || []).find(x => String(x.id) === d.mpoolundo); $("matpop").style.display = "none"; if (mp) return poolUndo(mp); return; }
   if (d.mpool !== undefined) { const mp = (S.permanents || []).find(x => String(x.id) === d.mpool); $("matpop").style.display = "none"; if (mp) return poolTap(mp, d.color); return; }
